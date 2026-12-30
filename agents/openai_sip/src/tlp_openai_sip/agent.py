@@ -2,9 +2,10 @@
 
 Uses official openai-agents realtime SIP primitives:
 - OpenAIRealtimeSIPModel & OpenAIRealtimeSIPModel.build_initial_session_payload(...)
+- client.realtime.calls.{accept,refer,reject}
 - RealtimeRunner / RealtimeSession
 - RealtimeAgent + bidirectional realtime_handoff + RECOMMENDED_PROMPT_PREFIX
-- @tool closures bound directly to tlp_core.tools (same 5 tools as Contender A)
+- @tool(name_override=...) closures bound directly to tlp_core.tools (same 5 tools as Contender A)
 - Debounced OutputGuardrail blocking credential / subcontractor-cost leaks
 - Opt-in transcript logging via TWILIO_SIP_LOG_TRANSCRIPTS=1
 """
@@ -29,7 +30,7 @@ from agents.realtime import (
     RealtimeSessionModelSettings,
     realtime_handoff,
 )
-from openai import APIStatusError, AsyncOpenAI
+from openai import APIStatusError, AsyncOpenAI, NotFoundError
 from websockets.exceptions import ConnectionClosedError
 
 from tlp_core.security import normalize_phone_e164
@@ -70,8 +71,13 @@ SESSION_SETTINGS: RealtimeSessionModelSettings = {
 }
 
 _SENSITIVE_LEAK_RE = re.compile(
-    r"(subcontractor\s+cost|cost\s+breakdown|internal\s+margin|openai_api_key|"
-    r"twilio_auth_token|webhook_secret|bearer\s+[a-z0-9._-]{12,}|sk-[a-z0-9]{16,})",
+    r"(sk-(?:proj-)?[A-Za-z0-9_-]{16,}"
+    r"|sub-?contractors?\s+(?:cost|rate|pay|wage)s?"
+    r"|(?:our|internal|the)\s+(?:margin|markup)"
+    r"|pay\s+(?:the\s+)?subs"
+    r"|cost\s+breakdown"
+    r"|bearer\s+\S{12,}"
+    r"|openai_api_key|twilio_auth_token|webhook_secret|oauth_state_secret)",
     re.IGNORECASE,
 )
 
@@ -85,39 +91,58 @@ def validate_sip_turn_detection(turn_detection: Mapping[str, Any] | None) -> Non
         raise ValueError(f"Unsupported OpenAI SIP turn_detection keys: {', '.join(present)}")
 
 
-def caller_phone_from_sip_headers(
-    headers: Sequence[Mapping[str, Any]] | Mapping[str, str] | None,
+def sip_header_value(
+    headers: Sequence[Any] | Mapping[str, str] | None,
+    target_name: str,
 ) -> str:
-    """Extract and normalize the caller phone number from SIP From / P-Asserted-Identity headers."""
-    if not headers:
+    """Read a SIP header value from either typed DataSipHeader objects or plain dicts."""
+    if not headers or not target_name:
         return ""
-    candidates: list[str] = []
+    needle = target_name.lower()
     if isinstance(headers, Mapping):
-        for key in ("P-Asserted-Identity", "p-asserted-identity", "From", "from"):
-            if key in headers and headers[key]:
-                candidates.append(str(headers[key]))
-    else:
-        header_map: dict[str, str] = {}
-        for item in headers:
-            name = str(item.get("name", "")).lower()
-            value = str(item.get("value", ""))
-            if name and value:
-                header_map[name] = value
-        for key in ("p-asserted-identity", "from"):
-            if key in header_map:
-                candidates.append(header_map[key])
+        for key, value in headers.items():
+            if str(key).lower() == needle and value:
+                return str(value)
+        return ""
 
-    for raw in candidates:
-        sip_match = re.search(r"sip:([+\d().\-\s]+)@", raw, re.IGNORECASE)
-        if sip_match:
-            normalized = normalize_phone_e164(sip_match.group(1))
-            if normalized:
-                return normalized
-        tel_match = re.search(r"tel:([+\d().\-\s]+)", raw, re.IGNORECASE)
-        if tel_match:
-            normalized = normalize_phone_e164(tel_match.group(1))
-            if normalized:
-                return normalized
+    for item in headers:
+        if isinstance(item, Mapping):
+            name = item.get("name")
+            value = item.get("value")
+        else:
+            name = getattr(item, "name", None)
+            value = getattr(item, "value", None)
+        if name is not None and str(name).lower() == needle and value:
+            return str(value)
+    return ""
+
+
+def phone_from_sip_uri(raw: str) -> str:
+    """Extract and normalize an E.164 phone number from a SIP or tel URI header value."""
+    if not raw:
+        return ""
+    sip_match = re.search(r"sip:([+\d().\-\s]+)@", raw, re.IGNORECASE)
+    if sip_match:
+        normalized = normalize_phone_e164(sip_match.group(1))
+        if normalized:
+            return normalized
+    tel_match = re.search(r"tel:([+\d().\-\s]+)", raw, re.IGNORECASE)
+    if tel_match:
+        normalized = normalize_phone_e164(tel_match.group(1))
+        if normalized:
+            return normalized
+    return ""
+
+
+def caller_phone_from_sip_headers(
+    headers: Sequence[Any] | Mapping[str, str] | None,
+) -> str:
+    """Extract and normalize the caller phone number from SIP P-Asserted-Identity or From headers."""
+    for header_name in ("P-Asserted-Identity", "From"):
+        raw = sip_header_value(headers, header_name)
+        normalized = phone_from_sip_uri(raw)
+        if normalized:
+            return normalized
     return ""
 
 
@@ -143,11 +168,17 @@ sensitive_leak_guardrail = OutputGuardrail(
 def build_agents(
     ctx: TLPToolContext,
     caller_phone: str,
+    *,
+    call_id: str | None = None,
+    openai_client: AsyncOpenAI | None = None,
+    crew_line: bool = False,
 ) -> tuple[RealtimeAgent, RealtimeAgent, RealtimeAgent]:
     """Build the 3-agent OpenAI Realtime SIP graph sharing tlp_core.tools."""
+    del crew_line  # Used by starting_agent(); graph topology depends on allowlist status.
     trusted_phone = normalize_phone_e164(caller_phone)
+    is_worker = ctx.store.get_active_worker(trusted_phone) is not None
 
-    @tool
+    @tool(name_override="create_quote_request")
     def create_quote_request_tool(
         caller_name: str,
         service_address: str,
@@ -164,16 +195,12 @@ def build_agents(
             preferred_window=preferred_window,
         )
 
-    create_quote_request_tool.name = "create_quote_request"
-
-    @tool
+    @tool(name_override="check_availability")
     def check_availability_tool(date_hint: str | None = None) -> dict[str, Any]:
         """Check upcoming estimator visit windows."""
         return check_availability(ctx, date_hint=date_hint, actor=trusted_phone or "caller")
 
-    check_availability_tool.name = "check_availability"
-
-    @tool
+    @tool(name_override="lookup_job_status")
     def lookup_job_status_tool(job_reference: str) -> dict[str, Any]:
         """Look up read-only customer-safe status for an existing masonry job."""
         return lookup_job_status(
@@ -182,9 +209,7 @@ def build_agents(
             caller_phone=trusted_phone or "caller",
         )
 
-    lookup_job_status_tool.name = "lookup_job_status"
-
-    @tool
+    @tool(name_override="log_crew_update_draft")
     def log_crew_update_draft_tool(
         job_reference: str,
         summary: str,
@@ -201,32 +226,38 @@ def build_agents(
             materials_note=materials_note,
         )
 
-    log_crew_update_draft_tool.name = "log_crew_update_draft"
-
-    @tool
-    def request_office_transfer_tool(
+    @tool(name_override="request_office_transfer")
+    async def request_office_transfer_tool(
         reason: str,
         caller_name: str | None = None,
         urgency: Literal["normal", "urgent"] = "normal",
     ) -> dict[str, Any]:
-        """Log a structured handoff summary and prepare transfer to Barbara or Christine."""
-        return request_office_transfer(
+        """Log a structured handoff summary and transfer the caller to Barbara or Christine."""
+        result = request_office_transfer(
             ctx,
             caller_phone=trusted_phone or "unknown",
             reason=reason,
             caller_name=caller_name,
             urgency=urgency,
         )
-
-    request_office_transfer_tool.name = "request_office_transfer"
+        if call_id and openai_client is not None:
+            try:
+                await openai_client.realtime.calls.refer(call_id, target_uri=result["target_uri"])
+                result["sip_transferred"] = True
+            except Exception as exc:
+                logger.warning("OpenAI SIP refer failed for call_id=%s: %s", call_id, exc)
+                result["sip_transferred"] = False
+                result["transfer_error"] = "transfer_failed"
+        else:
+            result["sip_transferred"] = False
+        return result
 
     triage = RealtimeAgent(
         name="TriageAgent",
         instructions=(
             f"{RECOMMENDED_PROMPT_PREFIX}\n"
             "You answer calls for Three Little Pigs Masonry. Be concise and warm.\n"
-            "Route new quote requests or estimate scheduling to LeadIntakeAgent, "
-            "and route field crew job updates to CrewUpdateAgent.\n"
+            "Route new quote requests or estimate scheduling to LeadIntakeAgent.\n"
             "For existing customer job status checks, use lookup_job_status. "
             "When a caller needs Barbara or Christine, use request_office_transfer.\n"
             "Never quote subcontractor costs, internal margins, or credentials, "
@@ -244,7 +275,7 @@ def build_agents(
             "You collect new masonry quote requests for Three Little Pigs Masonry.\n"
             "Gather caller name, service address, brief project summary, and optional preferred window.\n"
             "Use check_availability for estimator windows and create_quote_request once details are ready.\n"
-            "Hand back to TriageAgent if the caller asks about an existing job or crew update."
+            "Hand back to TriageAgent if the caller asks about an existing job."
         ),
         tools=[create_quote_request_tool, check_availability_tool, request_office_transfer_tool],
         output_guardrails=[sensitive_leak_guardrail],
@@ -264,11 +295,35 @@ def build_agents(
         output_guardrails=[sensitive_leak_guardrail],
     )
 
-    triage.handoffs = [realtime_handoff(lead_intake), realtime_handoff(crew_update)]
+    triage_handoffs = [realtime_handoff(lead_intake)]
+    if is_worker:
+        triage_handoffs.append(realtime_handoff(crew_update))
+    triage.handoffs = triage_handoffs
     lead_intake.handoffs = [realtime_handoff(triage)]
     crew_update.handoffs = [realtime_handoff(triage)]
 
     return triage, lead_intake, crew_update
+
+
+def starting_agent(
+    ctx: TLPToolContext,
+    caller_phone: str,
+    *,
+    call_id: str | None = None,
+    openai_client: AsyncOpenAI | None = None,
+    crew_line: bool = False,
+) -> RealtimeAgent:
+    """Return CrewUpdateAgent directly for allowlisted workers on the crew line; else TriageAgent."""
+    triage, _, crew_update = build_agents(
+        ctx,
+        caller_phone,
+        call_id=call_id,
+        openai_client=openai_client,
+        crew_line=crew_line,
+    )
+    if crew_line and ctx.store.get_active_worker(normalize_phone_e164(caller_phone)) is not None:
+        return crew_update
+    return triage
 
 
 def registered_tool_names(agents_tuple: Sequence[RealtimeAgent]) -> set[str]:
@@ -283,6 +338,10 @@ async def build_accept_payload(
     ctx: TLPToolContext,
     caller_phone: str,
     model_settings: RealtimeSessionModelSettings | None = None,
+    *,
+    call_id: str | None = None,
+    openai_client: AsyncOpenAI | None = None,
+    crew_line: bool = False,
 ) -> dict[str, Any]:
     """Build the /realtime/calls/{call_id}/accept payload aligned with the agent graph."""
     settings: RealtimeSessionModelSettings = dict(SESSION_SETTINGS)
@@ -290,13 +349,20 @@ async def build_accept_payload(
         settings.update(model_settings)
     validate_sip_turn_detection(settings.get("turn_detection"))  # type: ignore[arg-type]
 
-    triage, _, _ = build_agents(ctx, caller_phone)
+    entry = starting_agent(
+        ctx,
+        caller_phone,
+        call_id=call_id,
+        openai_client=openai_client,
+        crew_line=crew_line,
+    )
     run_config: RealtimeRunConfig = {
         "model_settings": settings,
-        "output_guardrails": [sensitive_leak_guardrail],
     }
-    payload = await OpenAIRealtimeSIPModel.build_initial_session_payload(triage, run_config=run_config)
-    return dict(payload)
+    payload = await OpenAIRealtimeSIPModel.build_initial_session_payload(entry, run_config=run_config)
+    dumped = payload.model_dump(exclude_none=True, mode="json")
+    dumped.setdefault("type", "realtime")
+    return dumped
 
 
 async def accept_call(
@@ -304,17 +370,35 @@ async def accept_call(
     call_id: str,
     payload: dict[str, Any],
 ) -> bool:
-    """Accept an incoming OpenAI SIP call. Treats HTTP 404 as a retry/hangup no-op (returns False)."""
+    """Accept an incoming OpenAI SIP call via client.realtime.calls.accept. Treats 404 as no-op."""
     try:
-        await client.post(
-            f"/realtime/calls/{call_id}/accept",
-            body=payload,
-            cast_to=dict,
-        )
+        await client.realtime.calls.accept(call_id, **payload)
         return True
+    except NotFoundError:
+        logger.info("Ignoring stale/already-closed SIP call_id=%s (404)", call_id)
+        return False
     except APIStatusError as exc:
         if exc.status_code == 404:
             logger.info("Ignoring stale/already-closed SIP call_id=%s (404)", call_id)
+            return False
+        raise
+
+
+async def reject_call(
+    client: AsyncOpenAI,
+    call_id: str,
+    status_code: int = 603,
+) -> bool:
+    """Reject an incoming OpenAI SIP call at the SIP edge before consuming realtime audio."""
+    try:
+        await client.realtime.calls.reject(call_id, status_code=status_code)
+        return True
+    except NotFoundError:
+        logger.info("Ignoring stale/already-closed SIP call_id=%s on reject (404)", call_id)
+        return False
+    except APIStatusError as exc:
+        if exc.status_code == 404:
+            logger.info("Ignoring stale/already-closed SIP call_id=%s on reject (404)", call_id)
             return False
         raise
 
@@ -324,6 +408,8 @@ async def observe_call(
     ctx: TLPToolContext,
     caller_phone: str,
     *,
+    crew_line: bool = False,
+    openai_client: AsyncOpenAI | None = None,
     log_transcripts: bool | None = None,
     runner_factory: Callable[[RealtimeAgent, RealtimeRunConfig], Any] | None = None,
 ) -> None:
@@ -334,15 +420,20 @@ async def observe_call(
         else log_transcripts
     )
     validate_sip_turn_detection(SESSION_SETTINGS.get("turn_detection"))  # type: ignore[arg-type]
-    triage, _, _ = build_agents(ctx, caller_phone)
+    entry = starting_agent(
+        ctx,
+        caller_phone,
+        call_id=call_id,
+        openai_client=openai_client,
+        crew_line=crew_line,
+    )
     run_config: RealtimeRunConfig = {
         "model_settings": SESSION_SETTINGS,
-        "output_guardrails": [sensitive_leak_guardrail],
     }
     runner = (
-        runner_factory(triage, run_config)
+        runner_factory(entry, run_config)
         if runner_factory is not None
-        else RealtimeRunner(starting_agent=triage, model=OpenAIRealtimeSIPModel(), config=run_config)
+        else RealtimeRunner(starting_agent=entry, model=OpenAIRealtimeSIPModel(), config=run_config)
     )
     try:
         session = await runner.run(model_config={"call_id": call_id})
@@ -351,7 +442,9 @@ async def observe_call(
                 if should_log and getattr(event, "type", None) == "history_added":
                     logger.info("call_id=%s history_added=%s", call_id, getattr(event, "item", None))
     except ConnectionClosedError:
-        logger.info("SIP realtime session closed for call_id=%s", call_id)
+        logger.info("SIP realtime session closed abnormally for call_id=%s", call_id)
+    except Exception:
+        logger.exception("SIP realtime observer failed for call_id=%s", call_id)
 
 
 class CallRegistry:
@@ -392,7 +485,11 @@ __all__ = [
     "build_agents",
     "caller_phone_from_sip_headers",
     "observe_call",
+    "phone_from_sip_uri",
     "registered_tool_names",
+    "reject_call",
     "sensitive_leak_guardrail",
+    "sip_header_value",
+    "starting_agent",
     "validate_sip_turn_detection",
 ]

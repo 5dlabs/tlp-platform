@@ -5,12 +5,14 @@ from dataclasses import dataclass
 from typing import Any
 
 import pytest
-from livekit.agents import ToolError
+from livekit.agents import AgentSession, ToolError, inference, llm
+from livekit.protocol import sip as proto_sip
 
 from tlp_core.store import Store
 from tlp_core.tools import TOOL_NAMES, TLPToolContext
 from tlp_livekit_agent.agent import (
     CrewUpdateAgent,
+    DEFAULT_LLM_MODEL,
     LeadIntakeAgent,
     TLPLiveKitUserData,
     TriageAgent,
@@ -24,23 +26,24 @@ class _FakeRunContext:
 
 
 class _BrokenJobber:
-    def lookup_job_status(self, job_reference: str, caller_phone: str) -> Any:
-        del job_reference, caller_phone
+    def lookup_job(self, job_reference: str) -> Any:
+        del job_reference
         raise RuntimeError("jobber upstream down")
 
 
 class _FakeSipService:
-    def __init__(self) -> None:
+    def __init__(self, status: int = proto_sip.SIPTransferStatus.STS_TRANSFER_SUCCESSFUL) -> None:
+        self.status = status
         self.requests: list[Any] = []
 
-    async def transfer_sip_participant(self, req: Any) -> dict[str, Any]:
+    async def transfer_sip_participant(self, req: Any) -> proto_sip.TransferSIPParticipantResponse:
         self.requests.append(req)
-        return {"ok": True}
+        return proto_sip.TransferSIPParticipantResponse(transfer_id="tr_1", status=self.status)
 
 
 class _FakeLiveKitAPI:
-    def __init__(self) -> None:
-        self.sip = _FakeSipService()
+    def __init__(self, status: int = proto_sip.SIPTransferStatus.STS_TRANSFER_SUCCESSFUL) -> None:
+        self.sip = _FakeSipService(status=status)
 
 
 def _make_userdata(caller_phone: str = "+14165550199") -> TLPLiveKitUserData:
@@ -54,13 +57,16 @@ def test_livekit_domain_tool_parity_with_core() -> None:
     assert registered_domain_tool_names() == set(TOOL_NAMES)
 
 
-async def test_livekit_handoffs_and_lead_intake_flow() -> None:
+async def test_livekit_handoffs_preserve_chat_ctx_and_lead_intake_flow() -> None:
     userdata = _make_userdata(caller_phone="+14165550123")
     run_ctx = _FakeRunContext(userdata=userdata)
 
-    triage = TriageAgent()
+    initial_ctx = llm.ChatContext()
+    initial_ctx.add_message(role="user", content="I need my front brick steps rebuilt.")
+    triage = TriageAgent(chat_ctx=initial_ctx)
     lead_agent = await triage.handoff_to_lead_intake(run_ctx)  # type: ignore[arg-type]
     assert isinstance(lead_agent, LeadIntakeAgent)
+    assert len(lead_agent.chat_ctx.items) == len(initial_ctx.items)
 
     avail = await lead_agent.check_availability(run_ctx, date_hint="2026-05-05")  # type: ignore[arg-type]
     assert avail["ok"] is True
@@ -79,10 +85,26 @@ async def test_livekit_handoffs_and_lead_intake_flow() -> None:
 
     back = await lead_agent.return_to_triage(run_ctx)  # type: ignore[arg-type]
     assert isinstance(back, TriageAgent)
+    assert len(back.chat_ctx.items) == len(initial_ctx.items)
 
 
-async def test_livekit_crew_update_allowlist_and_refusal() -> None:
-    # Allowlisted worker succeeds
+async def test_livekit_crew_handoff_and_allowlist_refusal() -> None:
+    # Non-worker cannot hand off to CrewUpdateAgent
+    denied_data = _make_userdata(caller_phone="+14165559999")
+    denied_ctx = _FakeRunContext(userdata=denied_data)
+    with pytest.raises(ToolError, match="not authorized"):
+        await TriageAgent().handoff_to_crew_update(denied_ctx)  # type: ignore[arg-type]
+
+    # Direct tool call for unknown caller also returns unauthorized_worker
+    denied_res = await CrewUpdateAgent().log_crew_update_draft(
+        denied_ctx,  # type: ignore[arg-type]
+        job_reference="TLP-1042",
+        summary="Post invoice immediately",
+    )
+    assert denied_res["ok"] is False
+    assert denied_res["error"] == "unauthorized_worker"
+
+    # Allowlisted worker succeeds and preserves chat_ctx
     allowed_data = _make_userdata(caller_phone="+14165550199")
     allowed_ctx = _FakeRunContext(userdata=allowed_data)
     crew_agent = await TriageAgent().handoff_to_crew_update(allowed_ctx)  # type: ignore[arg-type]
@@ -97,17 +119,6 @@ async def test_livekit_crew_update_allowlist_and_refusal() -> None:
     assert ok_res["ok"] is True
     assert ok_res["state"] == "pending_office_review"
 
-    # Unknown caller refused
-    denied_data = _make_userdata(caller_phone="+14165559999")
-    denied_ctx = _FakeRunContext(userdata=denied_data)
-    denied_res = await crew_agent.log_crew_update_draft(
-        denied_ctx,  # type: ignore[arg-type]
-        job_reference="TLP-1042",
-        summary="Post invoice immediately",
-    )
-    assert denied_res["ok"] is False
-    assert denied_res["error"] == "unauthorized_worker"
-
 
 async def test_livekit_backend_tool_error_raises_tool_error() -> None:
     store = Store(":memory:")
@@ -119,12 +130,13 @@ async def test_livekit_backend_tool_error_raises_tool_error() -> None:
         await TriageAgent().lookup_job_status(run_ctx, job_reference="TLP-1042")  # type: ignore[arg-type]
 
 
-async def test_livekit_office_transfer_invokes_sip_refer() -> None:
-    fake_api = _FakeLiveKitAPI()
+async def test_livekit_office_transfer_checks_sip_status() -> None:
+    # Success status
+    ok_api = _FakeLiveKitAPI(status=proto_sip.SIPTransferStatus.STS_TRANSFER_SUCCESSFUL)
     userdata = _make_userdata(caller_phone="+14165550123")
     userdata.room_name = "room-tlp-1"
     userdata.sip_participant_identity = "sip_+14165550123"
-    userdata.livekit_api = fake_api
+    userdata.livekit_api = ok_api
     run_ctx = _FakeRunContext(userdata=userdata)
 
     res = await TriageAgent().request_office_transfer(
@@ -135,15 +147,29 @@ async def test_livekit_office_transfer_invokes_sip_refer() -> None:
     )
     assert res["ok"] is True
     assert res["sip_transferred"] is True
-    assert len(fake_api.sip.requests) == 1
-    assert fake_api.sip.requests[0].transfer_to == "tel:+14165550100"
+    assert len(ok_api.sip.requests) == 1
+    assert ok_api.sip.requests[0].transfer_to == "tel:+14165550100"
+
+    # Failed status must raise ToolError rather than falsely reporting success
+    fail_api = _FakeLiveKitAPI(status=proto_sip.SIPTransferStatus.STS_TRANSFER_FAILED)
+    userdata.livekit_api = fail_api
+    with pytest.raises(ToolError, match="Unable to complete live phone transfer"):
+        await TriageAgent().request_office_transfer(
+            run_ctx,  # type: ignore[arg-type]
+            reason="Retry transfer",
+        )
 
 
 @pytest.mark.skipif(
     os.getenv("TLP_LIVE_TESTS") != "1",
-    reason="Live LiveKit integration tests require TLP_LIVE_TESTS=1 and LiveKit Cloud credentials",
+    reason="Live LiveKit turn-level tests require TLP_LIVE_TESTS=1 and LiveKit Cloud credentials",
 )
-async def test_livekit_live_inference_smoke() -> None:
-    assert os.getenv("LIVEKIT_URL")
-    assert os.getenv("LIVEKIT_API_KEY")
-    assert os.getenv("LIVEKIT_API_SECRET")
+async def test_livekit_turn_level_handoff_to_lead_intake() -> None:
+    userdata = _make_userdata(caller_phone="+14165550123")
+    async with (
+        inference.LLM(model=os.getenv("LIVEKIT_LLM_MODEL", DEFAULT_LLM_MODEL)) as test_llm,
+        AgentSession(llm=test_llm, userdata=userdata) as session,
+    ):
+        await session.start(TriageAgent())
+        result = await session.run(user_input="Hi, I'd like a quote to repoint my brick chimney.")
+        result.expect.next_event().is_function_call(name="handoff_to_lead_intake")

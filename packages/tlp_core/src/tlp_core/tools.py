@@ -2,10 +2,10 @@
 
 Invariants:
 - Both LiveKit (Contender A) and OpenAI Native SIP (Contender B) call these exact functions.
-- Every tool call appends an audit_log record (including denied attempts).
+- Every tool call appends an audit_log record (atomically with draft creation when mutating).
 - Draft-only mutations: zero direct writes to QuickBooks Online or financial ledgers.
 - Crew updates require an active phone-allowlisted worker in Store.
-- Customer job lookups return compact, cost-free facts only.
+- Customer job lookups enforce caller phone ownership and return compact, cost-free facts only.
 """
 
 from __future__ import annotations
@@ -57,12 +57,8 @@ def create_quote_request(
         draft_type="quote_request",
         payload=draft_input.model_dump(),
         created_by_phone=draft_input.caller_phone,
-    )
-    ctx.store.append_audit(
-        actor=draft_input.caller_phone,
-        action="tool.create_quote_request",
-        target_id=record.draft_id,
-        details={"state": record.state, "content_hash": record.content_hash},
+        audit_actor=draft_input.caller_phone,
+        audit_action="tool.create_quote_request",
     )
     return {
         "ok": True,
@@ -98,24 +94,46 @@ def lookup_job_status(
     job_reference: str,
     caller_phone: str,
 ) -> dict[str, Any]:
-    """Read-only customer-safe job status lookup (never returns cost/margin fields)."""
+    """Read-only customer-safe job status lookup enforcing caller phone ownership."""
     normalized_phone = normalize_phone_e164(caller_phone)
-    summary = ctx.jobber.lookup_job_status(job_reference=job_reference, caller_phone=normalized_phone)
-    ctx.store.append_audit(
-        actor=normalized_phone or "caller",
-        action="tool.lookup_job_status",
-        target_id=job_reference.strip().upper(),
-        details={"found": summary is not None},
-    )
-    if summary is None:
+    normalized_ref = job_reference.strip().upper()
+    record = ctx.jobber.lookup_job(job_reference=normalized_ref)
+    if record is None:
+        ctx.store.append_audit(
+            actor=normalized_phone or "caller",
+            action="tool.lookup_job_status",
+            target_id=normalized_ref,
+            details={"found": False},
+        )
         return {
             "ok": False,
             "error": "job_not_found",
             "message": "No matching job was found for that reference.",
         }
+
+    owner_phone = normalize_phone_e164(record.customer_phone_e164)
+    if not normalized_phone or normalized_phone != owner_phone:
+        ctx.store.append_audit(
+            actor=normalized_phone or "caller",
+            action="tool.lookup_job_status",
+            target_id=normalized_ref,
+            details={"found": False, "reason": "phone_mismatch"},
+        )
+        return {
+            "ok": False,
+            "error": "job_not_found",
+            "message": "No matching job was found for that reference.",
+        }
+
+    ctx.store.append_audit(
+        actor=normalized_phone,
+        action="tool.lookup_job_status",
+        target_id=normalized_ref,
+        details={"found": True},
+    )
     return {
         "ok": True,
-        "job": summary.model_dump(),
+        "job": record.summary.model_dump(),
     }
 
 
@@ -155,16 +173,11 @@ def log_crew_update_draft(
         draft_type="crew_update",
         payload=draft_input.model_dump(),
         created_by_phone=worker.phone_e164,
-    )
-    ctx.store.append_audit(
-        actor=worker.phone_e164,
-        action="tool.log_crew_update_draft",
-        target_id=record.draft_id,
-        details={
+        audit_actor=worker.phone_e164,
+        audit_action="tool.log_crew_update_draft",
+        audit_details={
             "worker_name": worker.name,
             "job_reference": draft_input.job_reference,
-            "state": record.state,
-            "content_hash": record.content_hash,
         },
     )
     return {
@@ -196,12 +209,9 @@ def request_office_transfer(
         draft_type="office_transfer",
         payload=transfer_input.model_dump(),
         created_by_phone=transfer_input.caller_phone,
-    )
-    ctx.store.append_audit(
-        actor=transfer_input.caller_phone,
-        action="tool.request_office_transfer",
-        target_id=record.draft_id,
-        details={"urgency": transfer_input.urgency, "target": ctx.office_transfer_target},
+        audit_actor=transfer_input.caller_phone,
+        audit_action="tool.request_office_transfer",
+        audit_details={"urgency": transfer_input.urgency, "target": ctx.office_transfer_target},
     )
     return {
         "ok": True,

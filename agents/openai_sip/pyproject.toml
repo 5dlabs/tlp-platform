@@ -9,8 +9,8 @@ description = "Contender B: OpenAI Agents SDK native SIP voice agent for Three L
 requires-python = ">=3.12"
 dependencies = [
     "tlp-core",
-    "openai-agents>=0.0.19",
-    "openai>=1.99.0",
+    "openai-agents>=0.30.0",
+    "openai>=3.69.1,<4",
     "websockets>=13.0",
 ]
 

@@ -6,19 +6,19 @@ ENV UV_COMPILE_BYTECODE=1 \
 
 WORKDIR /app
 
-COPY pyproject.toml uv.lock* .python-version ./
+COPY pyproject.toml uv.lock .python-version ./
 COPY packages/tlp_core/pyproject.toml packages/tlp_core/pyproject.toml
 COPY services/webhooks/pyproject.toml services/webhooks/pyproject.toml
 COPY agents/livekit/pyproject.toml agents/livekit/pyproject.toml
 COPY agents/openai_sip/pyproject.toml agents/openai_sip/pyproject.toml
 
-RUN uv sync --frozen --no-dev --no-install-workspace || uv sync --no-dev --no-install-workspace
+RUN uv sync --frozen --no-dev --no-install-workspace
 
 COPY packages ./packages
 COPY services ./services
 COPY agents ./agents
 
-RUN uv sync --frozen --no-dev || uv sync --no-dev
+RUN uv sync --frozen --no-dev
 
 FROM python:3.12-slim-bookworm AS runtime
 
@@ -39,4 +39,4 @@ USER 10001:10001
 
 EXPOSE 8000
 
-CMD ["uvicorn", "tlp_webhooks.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "tlp_webhooks.app:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000"]

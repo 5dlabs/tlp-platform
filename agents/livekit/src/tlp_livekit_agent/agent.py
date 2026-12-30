@@ -12,16 +12,22 @@ import os
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from livekit import api
 from livekit.agents import (
+    NOT_GIVEN,
     Agent,
     AgentServer,
     AgentSession,
     JobContext,
+    NotGivenOr,
     RunContext,
     ToolError,
+    TurnHandlingOptions,
     function_tool,
+    inference,
+    llm,
+    room_io,
 )
+from livekit.plugins import noise_cancellation
 from livekit.protocol import sip as proto_sip
 
 from tlp_core.security import normalize_phone_e164
@@ -38,8 +44,7 @@ from tlp_core.tools import (
 
 logger = logging.getLogger("tlp_livekit_agent")
 
-# Default LiveKit Inference model descriptors (overridable via env vars).
-# UNVERIFIED: Confirm active LiveKit Inference model availability against live project via `lk docs`.
+# Default LiveKit Inference model descriptors (verified in livekit.agents.inference).
 DEFAULT_STT_MODEL = "deepgram/nova-3"
 DEFAULT_LLM_MODEL = "openai/gpt-4.1-mini"
 DEFAULT_TTS_MODEL = "cartesia/sonic-3"
@@ -60,7 +65,7 @@ TLPRunContext = RunContext[TLPLiveKitUserData]
 
 
 async def transfer_sip_caller(userdata: TLPLiveKitUserData, transfer_to: str) -> bool:
-    """Execute a SIP REFER cold transfer via TransferSIPParticipant when in a live SIP room."""
+    """Execute a SIP REFER cold transfer via TransferSIPParticipant and verify response status."""
     if not (userdata.livekit_api and userdata.room_name and userdata.sip_participant_identity):
         return False
     req = proto_sip.TransferSIPParticipantRequest(
@@ -69,7 +74,12 @@ async def transfer_sip_caller(userdata: TLPLiveKitUserData, transfer_to: str) ->
         transfer_to=transfer_to,
         play_dialtone=True,
     )
-    await userdata.livekit_api.sip.transfer_sip_participant(req)
+    resp = await userdata.livekit_api.sip.transfer_sip_participant(req)
+    status = getattr(resp, "status", None)
+    if status != proto_sip.SIPTransferStatus.STS_TRANSFER_SUCCESSFUL:
+        raise ToolError(
+            "Unable to complete live phone transfer right now; summary was logged for the office."
+        )
     return True
 
 
@@ -89,9 +99,13 @@ async def _run_office_transfer(
     )
     try:
         transferred = await transfer_sip_caller(userdata, result["target_uri"])
+    except ToolError:
+        raise
     except Exception as exc:
         logger.warning("SIP transfer failed: %s", exc)
-        raise ToolError("Unable to complete live phone transfer right now; summary was logged for the office.") from exc
+        raise ToolError(
+            "Unable to complete live phone transfer right now; summary was logged for the office."
+        ) from exc
     result["sip_transferred"] = transferred
     return result
 
@@ -99,7 +113,7 @@ async def _run_office_transfer(
 class TriageAgent(Agent):
     """Entry agent greeting callers and routing to lead intake or crew updates."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, chat_ctx: NotGivenOr[llm.ChatContext | None] = NOT_GIVEN) -> None:
         super().__init__(
             instructions=(
                 "You answer phone calls for Three Little Pigs Masonry. Be concise and warm. "
@@ -109,7 +123,8 @@ class TriageAgent(Agent):
                 "When a caller needs Barbara or Christine, use request_office_transfer. "
                 "Never quote subcontractor costs, internal margins, or credentials, "
                 "and never claim anything was posted directly to QuickBooks."
-            )
+            ),
+            chat_ctx=chat_ctx,
         )
 
     @function_tool
@@ -140,27 +155,33 @@ class TriageAgent(Agent):
     async def handoff_to_lead_intake(self, context: TLPRunContext) -> Agent:
         """Transfer conversation control to LeadIntakeAgent for new quote requests or estimator availability."""
         del context
-        return LeadIntakeAgent()
+        return LeadIntakeAgent(chat_ctx=self.chat_ctx)
 
     @function_tool
     async def handoff_to_crew_update(self, context: TLPRunContext) -> Agent:
-        """Transfer conversation control to CrewUpdateAgent for field crew job updates."""
-        del context
-        return CrewUpdateAgent()
+        """Transfer conversation control to CrewUpdateAgent for allowlisted field crew updates."""
+        userdata = context.userdata
+        if userdata.tool_ctx.store.get_active_worker(userdata.caller_phone) is None:
+            raise ToolError("This phone number is not authorized for crew updates.")
+        return CrewUpdateAgent(chat_ctx=self.chat_ctx)
 
 
 class LeadIntakeAgent(Agent):
     """Focused specialist for new masonry quote requests and estimator availability."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, chat_ctx: NotGivenOr[llm.ChatContext | None] = NOT_GIVEN) -> None:
         super().__init__(
             instructions=(
                 "You collect new masonry quote requests for Three Little Pigs Masonry. "
                 "Gather caller name, service address, brief project summary, and optional preferred window. "
                 "Use check_availability for estimator windows and create_quote_request once details are ready. "
                 "Call return_to_triage if the caller asks about an existing job or crew update."
-            )
+            ),
+            chat_ctx=chat_ctx,
         )
+
+    async def on_enter(self) -> None:
+        self.session.generate_reply()
 
     @function_tool
     async def create_quote_request(
@@ -183,7 +204,9 @@ class LeadIntakeAgent(Agent):
                 preferred_window=preferred_window,
             )
         except Exception as exc:
-            raise ToolError("Could not save the quote request right now; please offer to transfer to the office.") from exc
+            raise ToolError(
+                "Could not save the quote request right now; please offer to transfer to the office."
+            ) from exc
 
     @function_tool
     async def check_availability(
@@ -217,21 +240,25 @@ class LeadIntakeAgent(Agent):
     async def return_to_triage(self, context: TLPRunContext) -> Agent:
         """Return conversation control to TriageAgent."""
         del context
-        return TriageAgent()
+        return TriageAgent(chat_ctx=self.chat_ctx)
 
 
 class CrewUpdateAgent(Agent):
     """Focused specialist for allowlisted field crew updates saved as office-review drafts."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, chat_ctx: NotGivenOr[llm.ChatContext | None] = NOT_GIVEN) -> None:
         super().__init__(
             instructions=(
                 "You log field updates from allowlisted Three Little Pigs Masonry crew members. "
                 "Always call log_crew_update_draft — updates are saved as drafts for office review "
                 "and never posted directly to QuickBooks. If the tool returns unauthorized_worker, "
                 "politely explain that this number is not authorized and offer to transfer to the office."
-            )
+            ),
+            chat_ctx=chat_ctx,
         )
+
+    async def on_enter(self) -> None:
+        self.session.generate_reply()
 
     @function_tool
     async def log_crew_update_draft(
@@ -271,7 +298,7 @@ class CrewUpdateAgent(Agent):
     async def return_to_triage(self, context: TLPRunContext) -> Agent:
         """Return conversation control to TriageAgent."""
         del context
-        return TriageAgent()
+        return TriageAgent(chat_ctx=self.chat_ctx)
 
 
 def registered_domain_tool_names() -> set[str]:
@@ -288,38 +315,69 @@ def registered_domain_tool_names() -> set[str]:
 
 
 def create_server(tool_ctx: TLPToolContext | None = None) -> AgentServer:
-    """Create the LiveKit AgentServer using LiveKit Inference defaults."""
+    """Create the LiveKit AgentServer using LiveKit Inference, TurnDetector, and BVCTelephony."""
     server = AgentServer()
 
     @server.rtc_session(agent_name="tlp-livekit-agent")
     async def entrypoint(ctx: JobContext) -> None:
         await ctx.connect()
-        active_tool_ctx = tool_ctx or TLPToolContext(
-            store=Store(os.getenv("TLP_DB_PATH", ":memory:")),
-            office_transfer_target=os.getenv("TLP_OFFICE_TRANSFER_URI", "tel:+10000000000"),
-        )
+        local_store: Store | None = None
+        if tool_ctx is None:
+            local_store = Store(os.getenv("TLP_DB_PATH", "./tlp_dev.sqlite3"))
+            seed_file = os.getenv("TLP_SEED_FILE", "")
+            if seed_file:
+                local_store.seed_from_file(seed_file)
+
+            async def _close_store(_reason: str = "") -> None:
+                local_store.close()
+
+            ctx.add_shutdown_callback(_close_store)
+            active_tool_ctx = TLPToolContext(
+                store=local_store,
+                office_transfer_target=os.getenv("TLP_OFFICE_TRANSFER_URI", "tel:+10000000000"),
+            )
+        else:
+            active_tool_ctx = tool_ctx
+
         participant = await ctx.wait_for_participant()
         raw_phone = (participant.attributes or {}).get("sip.phoneNumber", "")
         caller_phone = normalize_phone_e164(raw_phone)
 
-        livekit_api = api.LiveKitAPI()
+        if active_tool_ctx.store.is_blocked(caller_phone):
+            active_tool_ctx.store.append_audit(
+                actor=caller_phone or "unknown",
+                action="livekit.call.rejected_blocked",
+                target_id=ctx.room.name,
+                details={},
+            )
+            ctx.shutdown(reason="blocked")
+            return
+
         userdata = TLPLiveKitUserData(
             tool_ctx=active_tool_ctx,
             caller_phone=caller_phone,
             room_name=ctx.room.name,
             sip_participant_identity=participant.identity,
-            livekit_api=livekit_api,
+            livekit_api=ctx.api,
         )
         session: AgentSession[TLPLiveKitUserData] = AgentSession(
             stt=os.getenv("LIVEKIT_STT_MODEL", DEFAULT_STT_MODEL),
             llm=os.getenv("LIVEKIT_LLM_MODEL", DEFAULT_LLM_MODEL),
             tts=os.getenv("LIVEKIT_TTS_MODEL", DEFAULT_TTS_MODEL),
+            turn_handling=TurnHandlingOptions(
+                turn_detection=inference.TurnDetector(),
+            ),
             userdata=userdata,
         )
-        try:
-            await session.start(agent=TriageAgent(), room=ctx.room)
-        finally:
-            await livekit_api.aclose()
+        await session.start(
+            agent=TriageAgent(),
+            room=ctx.room,
+            room_options=room_io.RoomOptions(
+                audio_input=room_io.AudioInputOptions(
+                    noise_cancellation=noise_cancellation.BVCTelephony(),
+                ),
+            ),
+        )
 
     return server
 

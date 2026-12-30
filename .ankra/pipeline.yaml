@@ -35,8 +35,8 @@ stages:
     timeout: "10m"
     run: |
       set -eu
-      uv sync
-      uv run pytest -q
+      uv sync --locked
+      uv run --frozen pytest -q
 
   - name: "gate"
     kind: "gate"

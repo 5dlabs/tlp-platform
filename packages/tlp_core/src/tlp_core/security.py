@@ -8,7 +8,8 @@ import hmac
 import re
 import secrets
 import time
-from collections.abc import Mapping
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 
 MAX_WEBHOOK_BYTES = 1024 * 1024  # 1 MiB
 
@@ -39,24 +40,41 @@ def check_raw_body_size(body: bytes, max_bytes: int = MAX_WEBHOOK_BYTES) -> None
         raise PayloadTooLargeError(f"Webhook body size {len(body)} exceeds limit {max_bytes}")
 
 
-def compute_twilio_signature(url: str, params: Mapping[str, str], auth_token: str) -> str:
-    """Compute Twilio's X-Twilio-Signature (HMAC-SHA1 over URL + sorted key/value pairs, base64)."""
-    payload = url + "".join(f"{k}{params[k]}" for k in sorted(params.keys()))
+def compute_twilio_signature(
+    url: str,
+    params: Mapping[str, str] | Sequence[tuple[str, str]],
+    auth_token: str,
+) -> str:
+    """Compute Twilio's X-Twilio-Signature (HMAC-SHA1 over URL + sorted keys and unique sorted values)."""
+    grouped: dict[str, set[str]] = defaultdict(set)
+    if isinstance(params, Mapping):
+        for key, value in params.items():
+            grouped[str(key)].add(str(value))
+    else:
+        for key, value in params:
+            grouped[str(key)].add(str(value))
+
+    parts = [url]
+    for key in sorted(grouped.keys()):
+        for value in sorted(grouped[key]):
+            parts.append(f"{key}{value}")
+
+    payload = "".join(parts)
     digest = hmac.new(auth_token.encode("utf-8"), payload.encode("utf-8"), hashlib.sha1).digest()
     return base64.b64encode(digest).decode("ascii")
 
 
 def verify_twilio_signature(
     url: str,
-    params: Mapping[str, str],
+    params: Mapping[str, str] | Sequence[tuple[str, str]],
     signature: str | None,
     auth_token: str,
 ) -> bool:
-    """Constant-time verification for Twilio's X-Twilio-Signature header."""
+    """Constant-time verification for Twilio's X-Twilio-Signature header (byte-safe for non-ASCII)."""
     if not signature or not auth_token or not url:
         return False
     expected = compute_twilio_signature(url, params, auth_token)
-    return hmac.compare_digest(expected, signature.strip())
+    return hmac.compare_digest(expected.encode("utf-8"), signature.strip().encode("utf-8"))
 
 
 def sign_oauth_state(
@@ -82,7 +100,7 @@ def verify_oauth_state(
     secret: str,
     now: int | None = None,
 ) -> bool:
-    """Verify an HMAC-SHA256 OAuth state token's signature, provider binding, and expiry."""
+    """Verify an HMAC-SHA256 OAuth state token's signature, provider binding, and expiry (byte-safe)."""
     if not state or not expected_provider or not secret:
         return False
     parts = state.split(".")
@@ -100,4 +118,4 @@ def verify_oauth_state(
         return False
     message = f"{provider}.{expires_raw}.{nonce}"
     expected_sig = hmac.new(secret.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected_sig, provided_sig)
+    return hmac.compare_digest(expected_sig.encode("utf-8"), provided_sig.encode("utf-8"))

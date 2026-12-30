@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import json
+import sqlite3
+from pathlib import Path
+
 import pytest
 
 from tlp_core.models import IntakeEvent, JobStatusSummary
@@ -48,7 +52,7 @@ def test_tool_names_contract_and_no_ledger_post_methods() -> None:
         assert forbidden_field not in job_fields
 
 
-def test_create_quote_request_persists_draft_and_audit() -> None:
+def test_create_quote_request_persists_draft_and_audit_atomically() -> None:
     ctx = _make_ctx()
     result = create_quote_request(
         ctx,
@@ -73,23 +77,46 @@ def test_create_quote_request_persists_draft_and_audit() -> None:
     assert audits[0].target_id == result["draft_id"]
 
 
-def test_check_availability_and_lookup_job_status() -> None:
+def test_audit_log_is_append_only_via_sqlite_triggers() -> None:
+    store = Store(":memory:")
+    ev = store.append_audit("actor", "test.action", "target", {"k": "v"})
+
+    with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+        store._conn.execute("UPDATE audit_log SET action = 'tampered' WHERE id = ?", (ev.id,))
+
+    with pytest.raises(sqlite3.DatabaseError, match="append-only"):
+        store._conn.execute("DELETE FROM audit_log WHERE id = ?", (ev.id,))
+
+
+def test_check_availability_and_lookup_job_status_ownership() -> None:
     ctx = _make_ctx()
     avail = check_availability(ctx, date_hint="2026-05-05")
     assert avail["ok"] is True
     assert len(avail["slots"]) == 2
 
+    # Matching owner phone succeeds
     found = lookup_job_status(ctx, job_reference="tlp-1042", caller_phone="+14165550123")
     assert found["ok"] is True
     assert found["job"]["job_reference"] == "TLP-1042"
     assert "cost" not in found["job"]
 
+    # Non-owner phone gets identical job_not_found response (no enumeration oracle)
+    wrong_owner = lookup_job_status(ctx, job_reference="TLP-1042", caller_phone="+14165559999")
+    assert wrong_owner == {
+        "ok": False,
+        "error": "job_not_found",
+        "message": "No matching job was found for that reference.",
+    }
+
     missing = lookup_job_status(ctx, job_reference="TLP-9999", caller_phone="+14165550123")
-    assert missing["ok"] is False
-    assert missing["error"] == "job_not_found"
+    assert missing == wrong_owner
+
+    audits = ctx.store.list_audit_events()
+    mismatch_audit = [a for a in audits if a.details.get("reason") == "phone_mismatch"]
+    assert len(mismatch_audit) == 1
 
 
-def test_log_crew_update_draft_enforces_worker_allowlist() -> None:
+def test_log_crew_update_draft_enforces_worker_allowlist_and_deactivation() -> None:
     ctx = _make_ctx()
     denied = log_crew_update_draft(
         ctx,
@@ -113,11 +140,39 @@ def test_log_crew_update_draft_enforces_worker_allowlist() -> None:
     assert allowed["state"] == "pending_office_review"
     assert allowed["worker_name"] == "Marco"
 
-    audits = ctx.store.list_audit_events()
-    assert [a.action for a in audits] == [
-        "tool.log_crew_update_draft.denied",
-        "tool.log_crew_update_draft",
-    ]
+    assert ctx.store.deactivate_worker("+14165550199") is True
+    after_deact = log_crew_update_draft(
+        ctx,
+        worker_phone="+14165550199",
+        job_reference="TLP-1042",
+        summary="Another update",
+    )
+    assert after_deact["ok"] is False
+    assert after_deact["error"] == "unauthorized_worker"
+
+
+def test_block_unblock_and_seed_from_file(tmp_path: Path) -> None:
+    store = Store(":memory:")
+    assert store.is_blocked("+14165550000") is False
+    store.block_number("416-555-0000", reason="robocall", blocked_by="barbara")
+    assert store.is_blocked("+14165550000") is True
+    assert store.unblock_number("+14165550000") is True
+    assert store.is_blocked("+14165550000") is False
+
+    seed_file = tmp_path / "seed.json"
+    seed_file.write_text(
+        json.dumps(
+            {
+                "workers": [{"phone": "416-555-0199", "name": "Marco", "role": "mason"}],
+                "blocked": [{"phone": "+14165550666", "reason": "spam"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    counts = store.seed_from_file(seed_file)
+    assert counts == {"workers": 1, "blocked": 1}
+    assert store.get_active_worker("+14165550199") is not None
+    assert store.is_blocked("+14165550666") is True
 
 
 def test_request_office_transfer_logs_summary() -> None:
@@ -136,8 +191,9 @@ def test_request_office_transfer_logs_summary() -> None:
     assert draft.draft_type == "office_transfer"
 
 
-def test_intake_event_idempotency() -> None:
+def test_intake_event_idempotency_and_has_intake_event() -> None:
     store = Store(":memory:")
+    assert store.has_intake_event("twilio_sms", "SM1234567890") is False
     event = IntakeEvent(
         source="twilio_sms",
         external_id="SM1234567890",
@@ -149,9 +205,20 @@ def test_intake_event_idempotency() -> None:
     assert first_dup is False
     assert second_dup is True
     assert first_id == second_id
+    assert store.has_intake_event("twilio_sms", "SM1234567890") is True
 
 
-def test_twilio_signature_and_oauth_state_and_body_cap() -> None:
+def test_twilio_repeated_keys_signing() -> None:
+    url = "https://mycompany.com/myapp"
+    # Repeated form keys: Twilio signs every unique sorted value per sorted key
+    pairs_a = [("Tag", "b"), ("Tag", "a"), ("Body", "hi")]
+    pairs_b = [("Body", "hi"), ("Tag", "a"), ("Tag", "b")]
+    sig_a = compute_twilio_signature(url, pairs_a, "secret")
+    assert sig_a == compute_twilio_signature(url, pairs_b, "secret")
+    assert sig_a != compute_twilio_signature(url, dict(pairs_a), "secret")
+
+
+def test_twilio_signature_oauth_state_non_ascii_and_body_cap() -> None:
     url = "https://tlp-dev.5dlabs.ai/webhooks/twilio/sms"
     params = {"From": "+14165550199", "Body": "Hello", "MessageSid": "SM123"}
     token = "test-twilio-token"
@@ -160,6 +227,7 @@ def test_twilio_signature_and_oauth_state_and_body_cap() -> None:
     assert verify_twilio_signature(url, params, sig, token) is True
     assert verify_twilio_signature(url, params, "bad-sig", token) is False
     assert verify_twilio_signature(url, params, None, token) is False
+    assert verify_twilio_signature(url, params, "\xff\xfeé", token) is False
 
     secret = "oauth-test-secret"
     state = sign_oauth_state("jobber", secret, ttl_seconds=60, now=1_700_000_000)
@@ -167,6 +235,7 @@ def test_twilio_signature_and_oauth_state_and_body_cap() -> None:
     assert verify_oauth_state(state, "qbo", secret, now=1_700_000_030) is False
     assert verify_oauth_state(state, "jobber", secret, now=1_700_000_061) is False
     assert verify_oauth_state(state + "tamper", "jobber", secret, now=1_700_000_030) is False
+    assert verify_oauth_state("jobber.9999999999.nonce.é", "jobber", secret, now=1_700_000_030) is False
 
     assert normalize_phone_e164("416-555-0199") == "+14165550199"
     check_raw_body_size(b"x" * MAX_WEBHOOK_BYTES)

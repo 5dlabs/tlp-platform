@@ -3,6 +3,18 @@ kind: Namespace
 metadata:
   name: tlp-platform
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: tlp-platform-data
+  namespace: tlp-platform
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -10,6 +22,8 @@ metadata:
   namespace: tlp-platform
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: tlp-platform
@@ -23,6 +37,7 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        fsGroup: 10001
       containers:
         - name: tlp-platform
           image: registry.ankra.cloud/REPLACE_ORG/ankra-ci/tlp-platform:REPLACE_TAG
@@ -30,6 +45,9 @@ spec:
           ports:
             - containerPort: 8000
               name: http
+          envFrom:
+            - secretRef:
+                name: tlp-platform-secrets
           env:
             - name: HOST
               value: "0.0.0.0"
@@ -37,6 +55,13 @@ spec:
               value: "8000"
             - name: PUBLIC_BASE_URL
               value: "https://tlp-dev.5dlabs.ai"
+            - name: TLP_DB_PATH
+              value: "/data/tlp.sqlite3"
+            - name: TLP_SEED_FILE
+              value: "/data/seed.json"
+          volumeMounts:
+            - name: data
+              mountPath: /data
           readinessProbe:
             httpGet:
               path: /health
@@ -56,6 +81,10 @@ spec:
             limits:
               cpu: 500m
               memory: 512Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: tlp-platform-data
 ---
 apiVersion: v1
 kind: Service

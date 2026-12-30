@@ -1,6 +1,12 @@
 """Three Little Pigs Masonry shared core package."""
 
-from tlp_core.adapters import CalendarAdapter, JobberAdapter, StubCalendarAdapter, StubJobberAdapter
+from tlp_core.adapters import (
+    CalendarAdapter,
+    JobRecord,
+    JobberAdapter,
+    StubCalendarAdapter,
+    StubJobberAdapter,
+)
 from tlp_core.models import (
     AuditEvent,
     AvailabilitySlot,
@@ -41,6 +47,7 @@ __all__ = [
     "CrewUpdateDraft",
     "DraftRecord",
     "IntakeEvent",
+    "JobRecord",
     "JobStatusSummary",
     "JobberAdapter",
     "MAX_WEBHOOK_BYTES",

@@ -10,8 +10,12 @@ from tlp_openai_sip.agent import (
     build_agents,
     caller_phone_from_sip_headers,
     observe_call,
+    phone_from_sip_uri,
     registered_tool_names,
+    reject_call,
     sensitive_leak_guardrail,
+    sip_header_value,
+    starting_agent,
     validate_sip_turn_detection,
 )
 
@@ -25,7 +29,11 @@ __all__ = [
     "build_agents",
     "caller_phone_from_sip_headers",
     "observe_call",
+    "phone_from_sip_uri",
     "registered_tool_names",
+    "reject_call",
     "sensitive_leak_guardrail",
+    "sip_header_value",
+    "starting_agent",
     "validate_sip_turn_detection",
 ]

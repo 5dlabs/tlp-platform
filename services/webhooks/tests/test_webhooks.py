@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 from fastapi.testclient import TestClient
-from openai import APIStatusError, InvalidWebhookSignatureError
+from openai import InvalidWebhookSignatureError, NotFoundError
+from openai.types.webhooks.realtime_call_incoming_webhook_event import (
+    RealtimeCallIncomingWebhookEvent,
+)
 
 from tlp_core.security import MAX_WEBHOOK_BYTES, compute_twilio_signature, sign_oauth_state
 from tlp_core.store import Store
@@ -16,12 +18,37 @@ from tlp_webhooks.app import create_app
 from tlp_webhooks.settings import WebhookSettings
 
 
+def _make_sip_event(
+    call_id: str = "rtc_call_001",
+    from_uri: str = "<sip:+14165550123@pstn.twilio.com>",
+    to_uri: str = "<sip:+14165550001@sip.api.openai.com>",
+) -> RealtimeCallIncomingWebhookEvent:
+    return RealtimeCallIncomingWebhookEvent.model_validate(
+        {
+            "id": f"evt_{call_id}",
+            "created_at": 1700000000,
+            "type": "realtime.call.incoming",
+            "data": {
+                "call_id": call_id,
+                "sip_headers": [
+                    {"name": "From", "value": from_uri},
+                    {"name": "To", "value": to_uri},
+                ],
+            },
+        }
+    )
+
+
 class _FakeWebhooks:
-    def __init__(self, event: dict[str, Any] | None = None, fail_signature: bool = False) -> None:
+    def __init__(
+        self,
+        event: RealtimeCallIncomingWebhookEvent | None = None,
+        fail_signature: bool = False,
+    ) -> None:
         self._event = event
         self._fail_signature = fail_signature
 
-    def unwrap(self, payload: bytes, headers: Any) -> dict[str, Any]:
+    def unwrap(self, payload: bytes, headers: Any) -> RealtimeCallIncomingWebhookEvent:
         del payload, headers
         if self._fail_signature:
             raise InvalidWebhookSignatureError("bad signature")
@@ -29,37 +56,61 @@ class _FakeWebhooks:
         return self._event
 
 
+class _FakeCallsAPI:
+    def __init__(self, *, accept_mode: str = "ok") -> None:
+        self.accept_mode = accept_mode  # "ok", "404", "error_once"
+        self.accept_calls: list[str] = []
+        self.reject_calls: list[tuple[str, int]] = []
+        self.refer_calls: list[tuple[str, str]] = []
+
+    async def accept(self, call_id: str, **kwargs: Any) -> None:
+        del kwargs
+        self.accept_calls.append(call_id)
+        if self.accept_mode == "404":
+            req = httpx.Request("POST", f"https://api.openai.com/v1/realtime/calls/{call_id}/accept")
+            resp = httpx.Response(404, request=req)
+            raise NotFoundError("not found", response=resp, body=None)
+        if self.accept_mode == "error_once":
+            self.accept_mode = "ok"
+            raise RuntimeError("transient upstream 500")
+
+    async def reject(self, call_id: str, *, status_code: int = 603) -> None:
+        self.reject_calls.append((call_id, status_code))
+
+    async def refer(self, call_id: str, *, target_uri: str) -> None:
+        self.refer_calls.append((call_id, target_uri))
+
+
+class _FakeRealtimeNamespace:
+    def __init__(self, calls: _FakeCallsAPI) -> None:
+        self.calls = calls
+
+
 class _FakeOpenAIClient:
     def __init__(
         self,
         *,
-        event: dict[str, Any] | None = None,
+        event: RealtimeCallIncomingWebhookEvent | None = None,
         fail_signature: bool = False,
-        accept_status: int = 200,
+        accept_mode: str = "ok",
     ) -> None:
         self.webhooks = _FakeWebhooks(event=event, fail_signature=fail_signature)
-        self._accept_status = accept_status
-        self.accept_calls: list[str] = []
-
-    async def post(self, path: str, *, body: dict[str, Any], cast_to: type) -> dict[str, Any]:
-        del body, cast_to
-        self.accept_calls.append(path)
-        if self._accept_status == 404:
-            req = httpx.Request("POST", f"https://api.openai.com/v1{path}")
-            resp = httpx.Response(404, request=req)
-            raise APIStatusError("not found", response=resp, body=None)
-        return {"ok": True}
+        self.calls_api = _FakeCallsAPI(accept_mode=accept_mode)
+        self.realtime = _FakeRealtimeNamespace(self.calls_api)
 
 
-def _make_settings() -> WebhookSettings:
-    return WebhookSettings(
-        public_base_url="https://tlp-dev.5dlabs.ai",
-        db_path=":memory:",
-        oauth_state_secret="oauth-secret-123",
-        twilio_auth_token="twilio-token-123",
-        openai_api_key="test-key",
-        openai_webhook_secret="whsec_test",
-    )
+def _make_settings(**overrides: Any) -> WebhookSettings:
+    defaults: dict[str, Any] = {
+        "public_base_url": "https://tlp-dev.5dlabs.ai",
+        "db_path": ":memory:",
+        "oauth_state_secret": "oauth-secret-123",
+        "twilio_auth_token": "twilio-token-123",
+        "openai_api_key": "test-key",
+        "openai_webhook_secret": "whsec_test",
+        "crew_phone_number": "+14165550999",
+    }
+    defaults.update(overrides)
+    return WebhookSettings(**defaults)
 
 
 def test_health_and_oauth_callbacks() -> None:
@@ -76,86 +127,75 @@ def test_health_and_oauth_callbacks() -> None:
     assert ok_jobber.status_code == 200
     assert ok_jobber.json()["provider"] == "jobber"
 
-    # Cross-provider state must fail
-    bad_qbo = client.get("/oauth/qbo/callback", params={"code": "abc", "state": jobber_state})
-    assert bad_qbo.status_code == 400
+    assert client.get("/oauth/qbo/callback", params={"code": "abc", "state": jobber_state}).status_code == 400
+    assert client.get("/oauth/jobber/callback", params={"code": "abc", "state": "jobber.9999999999.n.é"}).status_code == 400
 
     qbo_state = sign_oauth_state("qbo", cfg.oauth_state_secret)
     ok_qbo = client.get("/oauth/qbo/callback", params={"code": "xyz", "state": qbo_state})
     assert ok_qbo.status_code == 200
     assert ok_qbo.json()["provider"] == "qbo"
 
-    missing_code = client.get("/oauth/qbo/callback", params={"state": qbo_state})
-    assert missing_code.status_code == 400
+    assert client.get("/oauth/qbo/callback", params={"state": qbo_state}).status_code == 400
 
 
-def test_twilio_sms_signature_allowlist_idempotency_and_size_cap() -> None:
+def test_twilio_sms_security_validation_blocklist_and_repeated_keys() -> None:
     cfg = _make_settings()
     store = Store(":memory:")
     store.upsert_worker("+14165550199", "Marco", role="mason", active=True)
+    store.block_number("+14165550666", reason="spam")
     client = TestClient(create_app(settings=cfg, store=store))
 
     url = f"{cfg.public_base_url}/webhooks/twilio/sms"
     params = {"From": "+14165550199", "Body": "Chimney cap done, 5 hrs", "MessageSid": "SM001"}
     sig = compute_twilio_signature(url, params, cfg.twilio_auth_token)
 
-    # Missing / bad signature -> 401
-    bad_resp = client.post("/webhooks/twilio/sms", content=urlencode(params), headers={"X-Twilio-Signature": "nope"})
-    assert bad_resp.status_code == 401
+    # Missing signature header -> 401
+    assert client.post("/webhooks/twilio/sms", content=urlencode(params)).status_code == 401
+    # Bad signature -> 401
+    assert client.post("/webhooks/twilio/sms", content=urlencode(params), headers={"X-Twilio-Signature": "nope"}).status_code == 401
+    # Non-ASCII signature byte -> 401 (never 500)
+    assert client.post("/webhooks/twilio/sms", content=urlencode(params), headers=[(b"x-twilio-signature", b"\xff")]).status_code == 401
 
     # Valid allowlisted worker -> 200 and creates draft
-    ok_resp = client.post("/webhooks/twilio/sms", content=urlencode(params), headers={"X-Twilio-Signature": sig})
-    assert ok_resp.status_code == 200
+    assert client.post("/webhooks/twilio/sms", content=urlencode(params), headers={"X-Twilio-Signature": sig}).status_code == 200
 
-    # Duplicate MessageSid -> 200 idempotent no-op (no second draft)
-    dup_resp = client.post("/webhooks/twilio/sms", content=urlencode(params), headers={"X-Twilio-Signature": sig})
-    assert dup_resp.status_code == 200
+    # Duplicate MessageSid -> 200 idempotent no-op
+    assert client.post("/webhooks/twilio/sms", content=urlencode(params), headers={"X-Twilio-Signature": sig}).status_code == 200
     crew_audits = [a for a in store.list_audit_events() if a.action == "tool.log_crew_update_draft"]
     assert len(crew_audits) == 1
 
-    # Unknown number -> silent 200 OK (no draft created)
-    unknown_params = {"From": "+14165559999", "Body": "Random spam", "MessageSid": "SM002"}
-    unknown_sig = compute_twilio_signature(url, unknown_params, cfg.twilio_auth_token)
-    unknown_resp = client.post(
-        "/webhooks/twilio/sms",
-        content=urlencode(unknown_params),
-        headers={"X-Twilio-Signature": unknown_sig},
-    )
-    assert unknown_resp.status_code == 200
-    assert any(a.action == "webhook.twilio_sms.ignored_unknown_number" for a in store.list_audit_events())
+    # Short body ("ok") -> 200 (never 500) and audited as rejected_invalid
+    short_params = {"From": "+14165550199", "Body": "ok", "MessageSid": "SM_SHORT"}
+    short_sig = compute_twilio_signature(url, short_params, cfg.twilio_auth_token)
+    short_resp = client.post("/webhooks/twilio/sms", content=urlencode(short_params), headers={"X-Twilio-Signature": short_sig})
+    assert short_resp.status_code == 200
+    assert any(a.action == "webhook.twilio_sms.rejected_invalid" for a in store.list_audit_events())
 
-    # Oversized body -> 413
-    oversized = client.post("/webhooks/twilio/sms", content=b"x" * (MAX_WEBHOOK_BYTES + 1))
-    assert oversized.status_code == 413
+    # Repeated form keys verified cleanly
+    rep_pairs = [("From", "+14165550199"), ("Body", "Repointed wall"), ("MessageSid", "SM_REP"), ("Tag", "b"), ("Tag", "a")]
+    rep_sig = compute_twilio_signature(url, rep_pairs, cfg.twilio_auth_token)
+    rep_resp = client.post("/webhooks/twilio/sms", content=urlencode(rep_pairs), headers={"X-Twilio-Signature": rep_sig})
+    assert rep_resp.status_code == 200
+
+    # Blocked sender -> silent 200 and audited
+    blk_params = {"From": "+14165550666", "Body": "Spam", "MessageSid": "SM_BLK"}
+    blk_sig = compute_twilio_signature(url, blk_params, cfg.twilio_auth_token)
+    assert client.post("/webhooks/twilio/sms", content=urlencode(blk_params), headers={"X-Twilio-Signature": blk_sig}).status_code == 200
+    assert any(a.action == "webhook.twilio_sms.blocked" for a in store.list_audit_events())
+
+    # Oversized body via Content-Length pre-check -> 413
+    assert client.post("/webhooks/twilio/sms", content=b"x", headers={"Content-Length": str(MAX_WEBHOOK_BYTES + 1)}).status_code == 413
 
 
-def test_openai_sip_webhook_headers_signature_dedupe_and_404() -> None:
+def test_openai_sip_webhook_typed_event_retry_after_error_blocklist_and_crew_line() -> None:
     cfg = _make_settings()
     store = Store(":memory:")
-    observed: list[tuple[str, str]] = []
+    store.upsert_worker("+14165550199", "Marco", role="mason", active=True)
+    store.block_number("+14165550666", reason="robocall")
+    observed: list[tuple[str, str, bool]] = []
 
-    async def _fake_observer(call_id: str, _ctx: TLPToolContext, caller_phone: str) -> None:
-        observed.append((call_id, caller_phone))
-        await asyncio.sleep(0)
-
-    event = {
-        "type": "realtime.call.incoming",
-        "data": {
-            "call_id": "rtc_call_001",
-            "sip_headers": [{"name": "From", "value": "<sip:+14165550123@pstn.twilio.com>"}],
-        },
-    }
-    fake_openai = _FakeOpenAIClient(event=event)
-    registry = CallRegistry()
-    client = TestClient(
-        create_app(
-            settings=cfg,
-            store=store,
-            openai_client=fake_openai,  # type: ignore[arg-type]
-            call_registry=registry,
-            observer=_fake_observer,
-        )
-    )
+    async def _fake_observer(call_id: str, _ctx: TLPToolContext, caller_phone: str, is_crew: bool) -> None:
+        observed.append((call_id, caller_phone, is_crew))
 
     valid_headers = {
         "webhook-id": "wh_1",
@@ -163,50 +203,83 @@ def test_openai_sip_webhook_headers_signature_dedupe_and_404() -> None:
         "webhook-signature": "v1,sig",
     }
 
-    # Missing headers -> 400
-    assert client.post("/webhooks/openai/sip", content=b"{}").status_code == 400
+    # Missing webhook secret -> 503 audited
+    no_secret_store = Store(":memory:")
+    no_secret_client = TestClient(create_app(settings=_make_settings(openai_webhook_secret=""), store=no_secret_store))
+    assert no_secret_client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers).status_code == 503
+    assert any(a.action == "webhook.openai_sip.misconfigured" for a in no_secret_store.list_audit_events())
 
-    # Oversized body -> 413
-    assert (
-        client.post(
-            "/webhooks/openai/sip",
-            content=b"a" * (MAX_WEBHOOK_BYTES + 1),
-            headers=valid_headers,
-        ).status_code
-        == 413
+    # Transient accept error -> 502 first, then retry succeeds (proves no premature dedupe)
+    retry_event = _make_sip_event(call_id="rtc_retry_1")
+    retry_openai = _FakeOpenAIClient(event=retry_event, accept_mode="error_once")
+    client = TestClient(
+        create_app(
+            settings=cfg,
+            store=store,
+            openai_client=retry_openai,  # type: ignore[arg-type]
+            call_registry=CallRegistry(),
+            observer=_fake_observer,
+        )
     )
+    assert client.post("/webhooks/openai/sip", content=b"{}").status_code == 400
+    assert client.post("/webhooks/openai/sip", content=b"{}", headers={**valid_headers, "Content-Length": str(MAX_WEBHOOK_BYTES + 1)}).status_code == 413
 
-    # First delivery -> accepted
-    r1 = client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers)
-    assert r1.status_code == 200
-    assert r1.json()["status"] == "accepted"
-    assert fake_openai.accept_calls == ["/realtime/calls/rtc_call_001/accept"]
-    assert observed == [("rtc_call_001", "+14165550123")]
+    r_err = client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers)
+    assert r_err.status_code == 502
+    assert store.has_intake_event("openai_sip", "rtc_retry_1") is False
 
-    # Duplicate delivery -> deduplicated
-    r2 = client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers)
-    assert r2.status_code == 200
-    assert r2.json()["status"] == "duplicate"
-    assert len(fake_openai.accept_calls) == 1
+    r_ok = client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers)
+    assert r_ok.status_code == 200
+    assert r_ok.json()["status"] == "accepted"
+    assert observed == [("rtc_retry_1", "+14165550123", False)]
+
+    # Duplicate delivery after accept -> deduplicated
+    r_dup = client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers)
+    assert r_dup.status_code == 200
+    assert r_dup.json()["status"] == "duplicate"
+
+    # Blocked caller -> rejected via SIP reject
+    blk_openai = _FakeOpenAIClient(event=_make_sip_event(call_id="rtc_blk_1", from_uri="<sip:+14165550666@pstn.twilio.com>"))
+    blk_client = TestClient(create_app(settings=cfg, store=store, openai_client=blk_openai, observer=_fake_observer))  # type: ignore[arg-type]
+    r_blk = blk_client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers)
+    assert r_blk.status_code == 200
+    assert r_blk.json()["status"] == "rejected"
+    assert blk_openai.calls_api.reject_calls == [("rtc_blk_1", 603)]
+
+    # Crew line unknown caller -> rejected
+    crew_unknown_openai = _FakeOpenAIClient(
+        event=_make_sip_event(
+            call_id="rtc_crew_unauth",
+            from_uri="<sip:+14165558888@pstn.twilio.com>",
+            to_uri="<sip:+14165550999@sip.api.openai.com>",
+        )
+    )
+    crew_unknown_client = TestClient(create_app(settings=cfg, store=store, openai_client=crew_unknown_openai, observer=_fake_observer))  # type: ignore[arg-type]
+    r_cu = crew_unknown_client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers)
+    assert r_cu.status_code == 200
+    assert r_cu.json()["status"] == "rejected"
+    assert crew_unknown_openai.calls_api.reject_calls == [("rtc_crew_unauth", 603)]
+
+    # Crew line allowlisted worker -> accepted with crew_line=True
+    crew_ok_openai = _FakeOpenAIClient(
+        event=_make_sip_event(
+            call_id="rtc_crew_ok",
+            from_uri="<sip:+14165550199@pstn.twilio.com>",
+            to_uri="<sip:+14165550999@sip.api.openai.com>",
+        )
+    )
+    crew_ok_client = TestClient(create_app(settings=cfg, store=store, openai_client=crew_ok_openai, observer=_fake_observer))  # type: ignore[arg-type]
+    r_cok = crew_ok_client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers)
+    assert r_cok.status_code == 200
+    assert r_cok.json()["status"] == "accepted"
+    assert ("rtc_crew_ok", "+14165550199", True) in observed
 
     # Invalid signature -> 401
-    bad_sig_client = TestClient(
-        create_app(
-            settings=cfg,
-            store=Store(":memory:"),
-            openai_client=_FakeOpenAIClient(fail_signature=True),  # type: ignore[arg-type]
-        )
-    )
+    bad_sig_client = TestClient(create_app(settings=cfg, store=Store(":memory:"), openai_client=_FakeOpenAIClient(fail_signature=True)))  # type: ignore[arg-type]
     assert bad_sig_client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers).status_code == 401
 
-    # 404 stale call on accept -> returns 200 no-op
-    stale_client = TestClient(
-        create_app(
-            settings=cfg,
-            store=Store(":memory:"),
-            openai_client=_FakeOpenAIClient(event=event, accept_status=404),  # type: ignore[arg-type]
-        )
-    )
+    # 404 stale call on accept -> 200 no-op
+    stale_client = TestClient(create_app(settings=cfg, store=Store(":memory:"), openai_client=_FakeOpenAIClient(event=_make_sip_event("rtc_404"), accept_mode="404")))  # type: ignore[arg-type]
     r404 = stale_client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers)
     assert r404.status_code == 200
     assert r404.json()["status"] == "stale_call_ignored"

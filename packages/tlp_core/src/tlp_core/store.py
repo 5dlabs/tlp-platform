@@ -1,10 +1,12 @@
-"""Minimal SQLite operational store for Three Little Pigs Masonry.
+"""Minimal thread-safe SQLite operational store for Three Little Pigs Masonry.
 
 Invariants:
 - Zero second financial ledger: no invoice, bill, payment, approve, or post methods.
+- Thread-safe via a reentrant lock guarding all SQLite operations.
 - Idempotent intake_events keyed on (source, external_id) for MessageSid / call_id deduplication.
-- Drafts carry a deterministic SHA-256 content_hash (anti-TOCTOU) and stay in pending_office_review.
-- Append-only audit_log capturing every tool call and security/intake decision.
+- Drafts carry a deterministic SHA-256 content_hash (anti-TOCTOU), stay in pending_office_review,
+  and commit atomically with their audit_log entry in one transaction.
+- Database-enforced append-only audit_log via SQLite BEFORE UPDATE / BEFORE DELETE triggers.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Literal
@@ -26,16 +29,20 @@ def compute_content_hash(payload: dict[str, Any]) -> str:
 
 
 class Store:
-    """SQLite operational store (dev/test) with Postgres-ready schema conventions."""
+    """Thread-safe SQLite operational store (dev/test) with Postgres-ready schema conventions."""
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self._db_path = str(db_path)
+        self._lock = threading.RLock()
+        if self._db_path != ":memory:":
+            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
-        if self._db_path != ":memory:":
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-        self._conn.execute("PRAGMA foreign_keys=ON;")
-        self._init_schema()
+        with self._lock:
+            if self._db_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._init_schema()
 
     def _init_schema(self) -> None:
         with self._conn:
@@ -46,6 +53,13 @@ class Store:
                     name TEXT NOT NULL,
                     role TEXT NOT NULL DEFAULT 'crew',
                     active INTEGER NOT NULL DEFAULT 1
+                );
+
+                CREATE TABLE IF NOT EXISTS blocked_numbers (
+                    phone_e164 TEXT PRIMARY KEY,
+                    reason TEXT NOT NULL DEFAULT '',
+                    blocked_at TEXT NOT NULL,
+                    blocked_by TEXT NOT NULL DEFAULT 'system'
                 );
 
                 CREATE TABLE IF NOT EXISTS intake_events (
@@ -76,11 +90,24 @@ class Store:
                     details_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TRIGGER IF NOT EXISTS audit_log_no_update
+                BEFORE UPDATE ON audit_log
+                BEGIN
+                    SELECT RAISE(ABORT, 'audit_log is append-only');
+                END;
+
+                CREATE TRIGGER IF NOT EXISTS audit_log_no_delete
+                BEFORE DELETE ON audit_log
+                BEGIN
+                    SELECT RAISE(ABORT, 'audit_log is append-only');
+                END;
                 """
             )
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
     def upsert_worker(
         self,
@@ -90,28 +117,42 @@ class Store:
         active: bool = True,
     ) -> WorkerRecord:
         phone_e164 = normalize_phone_e164(phone)
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO workers (phone_e164, name, role, active)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(phone_e164) DO UPDATE SET
-                    name = excluded.name,
-                    role = excluded.role,
-                    active = excluded.active
-                """,
-                (phone_e164, name, role, 1 if active else 0),
-            )
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO workers (phone_e164, name, role, active)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(phone_e164) DO UPDATE SET
+                        name = excluded.name,
+                        role = excluded.role,
+                        active = excluded.active
+                    """,
+                    (phone_e164, name, role, 1 if active else 0),
+                )
         return WorkerRecord(phone_e164=phone_e164, name=name, role=role, active=active)
+
+    def deactivate_worker(self, phone: str) -> bool:
+        phone_e164 = normalize_phone_e164(phone)
+        if not phone_e164:
+            return False
+        with self._lock:
+            with self._conn:
+                cursor = self._conn.execute(
+                    "UPDATE workers SET active = 0 WHERE phone_e164 = ?",
+                    (phone_e164,),
+                )
+                return cursor.rowcount > 0
 
     def get_active_worker(self, phone: str) -> WorkerRecord | None:
         phone_e164 = normalize_phone_e164(phone)
         if not phone_e164:
             return None
-        row = self._conn.execute(
-            "SELECT phone_e164, name, role, active FROM workers WHERE phone_e164 = ? AND active = 1",
-            (phone_e164,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT phone_e164, name, role, active FROM workers WHERE phone_e164 = ? AND active = 1",
+                (phone_e164,),
+            ).fetchone()
         if row is None:
             return None
         return WorkerRecord(
@@ -121,47 +162,141 @@ class Store:
             active=bool(row["active"]),
         )
 
+    def block_number(self, phone: str, reason: str = "", blocked_by: str = "system") -> str:
+        phone_e164 = normalize_phone_e164(phone)
+        if not phone_e164:
+            raise ValueError("Cannot block an empty phone number")
+        now = utc_now_iso()
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO blocked_numbers (phone_e164, reason, blocked_at, blocked_by)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(phone_e164) DO UPDATE SET
+                        reason = excluded.reason,
+                        blocked_at = excluded.blocked_at,
+                        blocked_by = excluded.blocked_by
+                    """,
+                    (phone_e164, reason, now, blocked_by),
+                )
+        return phone_e164
+
+    def unblock_number(self, phone: str) -> bool:
+        phone_e164 = normalize_phone_e164(phone)
+        if not phone_e164:
+            return False
+        with self._lock:
+            with self._conn:
+                cursor = self._conn.execute(
+                    "DELETE FROM blocked_numbers WHERE phone_e164 = ?",
+                    (phone_e164,),
+                )
+                return cursor.rowcount > 0
+
+    def is_blocked(self, phone: str) -> bool:
+        phone_e164 = normalize_phone_e164(phone)
+        if not phone_e164:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM blocked_numbers WHERE phone_e164 = ?",
+                (phone_e164,),
+            ).fetchone()
+        return row is not None
+
+    def seed_from_file(self, path: str | Path) -> dict[str, int]:
+        """Idempotently seed workers and blocked numbers from a JSON file."""
+        seed_path = Path(path)
+        data = json.loads(seed_path.read_text(encoding="utf-8"))
+        workers_count = 0
+        blocked_count = 0
+        with self._lock:
+            for item in data.get("workers", []):
+                self.upsert_worker(
+                    phone=item["phone"],
+                    name=item["name"],
+                    role=item.get("role", "crew"),
+                    active=bool(item.get("active", True)),
+                )
+                workers_count += 1
+            for item in data.get("blocked", []):
+                self.block_number(
+                    phone=item["phone"],
+                    reason=item.get("reason", ""),
+                    blocked_by=item.get("blocked_by", "seed"),
+                )
+                blocked_count += 1
+        return {"workers": workers_count, "blocked": blocked_count}
+
+    def has_intake_event(self, source: str, external_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM intake_events WHERE source = ? AND external_id = ?",
+                (source, external_id),
+            ).fetchone()
+        return row is not None
+
     def record_intake_event(self, event: IntakeEvent) -> tuple[int, bool]:
         """Insert an intake event idempotently. Returns (row_id, is_duplicate)."""
         payload_json = json.dumps(event.payload, sort_keys=True, separators=(",", ":"))
         caller = normalize_phone_e164(event.caller_phone) if event.caller_phone else ""
-        try:
-            with self._conn:
-                cursor = self._conn.execute(
-                    """
-                    INSERT INTO intake_events (source, external_id, caller_phone, payload_json, created_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (event.source, event.external_id, caller, payload_json, event.created_at),
-                )
-                return int(cursor.lastrowid), False
-        except sqlite3.IntegrityError:
-            row = self._conn.execute(
-                "SELECT id FROM intake_events WHERE source = ? AND external_id = ?",
-                (event.source, event.external_id),
-            ).fetchone()
-            return (int(row["id"]) if row is not None else -1), True
+        with self._lock:
+            try:
+                with self._conn:
+                    cursor = self._conn.execute(
+                        """
+                        INSERT INTO intake_events (source, external_id, caller_phone, payload_json, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (event.source, event.external_id, caller, payload_json, event.created_at),
+                    )
+                    return int(cursor.lastrowid), False
+            except sqlite3.IntegrityError:
+                row = self._conn.execute(
+                    "SELECT id FROM intake_events WHERE source = ? AND external_id = ?",
+                    (event.source, event.external_id),
+                ).fetchone()
+                return (int(row["id"]) if row is not None else -1), True
 
     def create_draft(
         self,
         draft_type: Literal["quote_request", "crew_update", "office_transfer"],
         payload: dict[str, Any],
         created_by_phone: str,
+        *,
+        audit_actor: str | None = None,
+        audit_action: str | None = None,
+        audit_details: dict[str, Any] | None = None,
     ) -> DraftRecord:
+        """Create a pending_office_review draft, atomically writing its audit_log row when provided."""
         draft_id = f"drf_{uuid.uuid4().hex[:12]}"
         content_hash = compute_content_hash(payload)
         created_at = utc_now_iso()
         normalized_phone = normalize_phone_e164(created_by_phone)
         payload_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO drafts (
-                    draft_id, draft_type, state, content_hash, payload_json, created_by_phone, created_at
-                ) VALUES (?, ?, 'pending_office_review', ?, ?, ?, ?)
-                """,
-                (draft_id, draft_type, content_hash, payload_json, normalized_phone, created_at),
-            )
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO drafts (
+                        draft_id, draft_type, state, content_hash, payload_json, created_by_phone, created_at
+                    ) VALUES (?, ?, 'pending_office_review', ?, ?, ?, ?)
+                    """,
+                    (draft_id, draft_type, content_hash, payload_json, normalized_phone, created_at),
+                )
+                if audit_action is not None:
+                    merged_details = dict(audit_details or {})
+                    merged_details.setdefault("state", "pending_office_review")
+                    merged_details.setdefault("content_hash", content_hash)
+                    details_json = json.dumps(merged_details, sort_keys=True, separators=(",", ":"))
+                    self._conn.execute(
+                        """
+                        INSERT INTO audit_log (actor, action, target_id, details_json, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (audit_actor or normalized_phone or "system", audit_action, draft_id, details_json, created_at),
+                    )
         return DraftRecord(
             draft_id=draft_id,
             draft_type=draft_type,
@@ -173,13 +308,14 @@ class Store:
         )
 
     def get_draft(self, draft_id: str) -> DraftRecord | None:
-        row = self._conn.execute(
-            """
-            SELECT draft_id, draft_type, state, content_hash, payload_json, created_by_phone, created_at
-            FROM drafts WHERE draft_id = ?
-            """,
-            (draft_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT draft_id, draft_type, state, content_hash, payload_json, created_by_phone, created_at
+                FROM drafts WHERE draft_id = ?
+                """,
+                (draft_id,),
+            ).fetchone()
         if row is None:
             return None
         return DraftRecord(
@@ -202,15 +338,16 @@ class Store:
         created_at = utc_now_iso()
         safe_details = details or {}
         details_json = json.dumps(safe_details, sort_keys=True, separators=(",", ":"))
-        with self._conn:
-            cursor = self._conn.execute(
-                """
-                INSERT INTO audit_log (actor, action, target_id, details_json, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (actor, action, target_id, details_json, created_at),
-            )
-            row_id = int(cursor.lastrowid)
+        with self._lock:
+            with self._conn:
+                cursor = self._conn.execute(
+                    """
+                    INSERT INTO audit_log (actor, action, target_id, details_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (actor, action, target_id, details_json, created_at),
+                )
+                row_id = int(cursor.lastrowid)
         return AuditEvent(
             id=row_id,
             actor=actor,
@@ -221,10 +358,11 @@ class Store:
         )
 
     def list_audit_events(self, limit: int = 100) -> list[AuditEvent]:
-        rows = self._conn.execute(
-            "SELECT id, actor, action, target_id, details_json, created_at FROM audit_log ORDER BY id ASC LIMIT ?",
-            (limit,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, actor, action, target_id, details_json, created_at FROM audit_log ORDER BY id ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
         return [
             AuditEvent(
                 id=int(row["id"]),

@@ -9,8 +9,9 @@ description = "Contender A: LiveKit Agents Python voice agent for Three Little P
 requires-python = ">=3.12"
 dependencies = [
     "tlp-core",
-    "livekit-agents>=1.0.0",
-    "livekit-api>=1.0.0",
+    "livekit-agents>=1.9.7",
+    "livekit-api>=2.1.0",
+    "livekit-plugins-noise-cancellation>=0.3.3",
 ]
 
 [tool.hatch.build.targets.wheel]

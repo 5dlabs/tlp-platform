@@ -2,19 +2,17 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from openai import AsyncOpenAI, InvalidWebhookSignatureError
+from pydantic import ValidationError
 
 from tlp_core.models import IntakeEvent
 from tlp_core.security import (
     MAX_WEBHOOK_BYTES,
-    PayloadTooLargeError,
-    check_raw_body_size,
     normalize_phone_e164,
     verify_oauth_state,
     verify_twilio_signature,
@@ -27,13 +25,36 @@ from tlp_openai_sip.agent import (
     build_accept_payload,
     caller_phone_from_sip_headers,
     observe_call,
+    phone_from_sip_uri,
+    reject_call,
+    sip_header_value,
 )
 from tlp_webhooks.settings import WebhookSettings
 
 REQUIRED_OPENAI_WEBHOOK_HEADERS = ("webhook-id", "webhook-timestamp", "webhook-signature")
 EMPTY_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
 
-ObserverFn = Callable[[str, TLPToolContext, str], Awaitable[None]]
+ObserverFn = Callable[[str, TLPToolContext, str, bool], Awaitable[None]]
+
+
+async def _read_capped_body(request: Request, max_bytes: int = MAX_WEBHOOK_BYTES) -> bytes:
+    """Enforce max_bytes before full buffering via Content-Length pre-check and streaming cap."""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > max_bytes:
+                raise HTTPException(status_code=413, detail="Webhook payload exceeds limit")
+        except ValueError:
+            pass
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(status_code=413, detail="Webhook payload exceeds limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _extract_event_fields(event: Any) -> tuple[str, str, Any]:
@@ -51,6 +72,13 @@ def _extract_event_fields(event: Any) -> tuple[str, str, Any]:
     return event_type, call_id, sip_headers
 
 
+def _first_param(pairs: list[tuple[str, str]], key: str) -> str:
+    for k, v in pairs:
+        if k == key:
+            return v
+    return ""
+
+
 def create_app(
     *,
     settings: WebhookSettings | None = None,
@@ -61,14 +89,16 @@ def create_app(
 ) -> FastAPI:
     cfg = settings or WebhookSettings.from_env()
     active_store = store or Store(cfg.db_path)
+    if cfg.seed_file:
+        active_store.seed_from_file(cfg.seed_file)
+
     tool_ctx = TLPToolContext(
         store=active_store,
         office_transfer_target=cfg.office_transfer_target,
     )
     registry = call_registry or CallRegistry()
-    active_observer: ObserverFn = observer or (
-        lambda cid, ctx, phone: observe_call(cid, ctx, phone)
-    )
+    pending_calls: set[str] = set()
+    crew_number_e164 = normalize_phone_e164(cfg.crew_phone_number) if cfg.crew_phone_number else ""
 
     def _get_openai_client() -> AsyncOpenAI:
         nonlocal openai_client
@@ -78,6 +108,16 @@ def create_app(
                 webhook_secret=cfg.openai_webhook_secret or None,
             )
         return openai_client
+
+    active_observer: ObserverFn = observer or (
+        lambda cid, ctx, phone, is_crew: observe_call(
+            cid,
+            ctx,
+            phone,
+            crew_line=is_crew,
+            openai_client=_get_openai_client(),
+        )
+    )
 
     fastapi_app = FastAPI(title="tlp-webhooks", version="0.1.0")
     fastapi_app.state.store = active_store
@@ -121,27 +161,31 @@ def create_app(
 
     @fastapi_app.post("/webhooks/twilio/sms")
     async def twilio_sms_webhook(request: Request) -> Response:
-        raw_body = await request.body()
-        try:
-            check_raw_body_size(raw_body, MAX_WEBHOOK_BYTES)
-        except PayloadTooLargeError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
-
-        params = dict(parse_qsl(raw_body.decode("utf-8", errors="replace"), keep_blank_values=True))
+        raw_body = await _read_capped_body(request, MAX_WEBHOOK_BYTES)
+        pairs = parse_qsl(raw_body.decode("utf-8", errors="replace"), keep_blank_values=True)
         expected_url = f"{cfg.public_base_url.rstrip('/')}/webhooks/twilio/sms"
         signature = request.headers.get("X-Twilio-Signature")
-        if not verify_twilio_signature(expected_url, params, signature, cfg.twilio_auth_token):
+        if not verify_twilio_signature(expected_url, pairs, signature, cfg.twilio_auth_token):
             active_store.append_audit(
                 actor="twilio_sms",
                 action="webhook.twilio_sms.invalid_signature",
-                target_id=params.get("MessageSid"),
+                target_id=_first_param(pairs, "MessageSid") or None,
                 details={},
             )
             raise HTTPException(status_code=401, detail="Invalid Twilio webhook signature")
 
-        from_phone = normalize_phone_e164(params.get("From", ""))
-        message_sid = params.get("MessageSid", "").strip() or "missing-sid"
-        body_text = params.get("Body", "").strip()
+        from_phone = normalize_phone_e164(_first_param(pairs, "From"))
+        message_sid = _first_param(pairs, "MessageSid").strip() or "missing-sid"
+        body_text = _first_param(pairs, "Body").strip()
+
+        if active_store.is_blocked(from_phone):
+            active_store.append_audit(
+                actor=from_phone or "unknown",
+                action="webhook.twilio_sms.blocked",
+                target_id=message_sid,
+                details={},
+            )
+            return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
 
         _, is_dup = active_store.record_intake_event(
             IntakeEvent(
@@ -165,21 +209,25 @@ def create_app(
             return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
 
         if body_text:
-            log_crew_update_draft(
-                tool_ctx,
-                worker_phone=from_phone,
-                job_reference="SMS-UNASSIGNED",
-                summary=body_text[:1000],
-            )
+            try:
+                log_crew_update_draft(
+                    tool_ctx,
+                    worker_phone=from_phone,
+                    job_reference="SMS-UNASSIGNED",
+                    summary=body_text[:1000],
+                )
+            except ValidationError as exc:
+                active_store.append_audit(
+                    actor=from_phone,
+                    action="webhook.twilio_sms.rejected_invalid",
+                    target_id=message_sid,
+                    details={"error": str(exc.error_count())},
+                )
         return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
 
     @fastapi_app.post("/webhooks/openai/sip")
     async def openai_sip_webhook(request: Request) -> dict[str, Any]:
-        raw_body = await request.body()
-        try:
-            check_raw_body_size(raw_body, MAX_WEBHOOK_BYTES)
-        except PayloadTooLargeError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        raw_body = await _read_capped_body(request, MAX_WEBHOOK_BYTES)
 
         missing_headers = [h for h in REQUIRED_OPENAI_WEBHOOK_HEADERS if h not in request.headers]
         if missing_headers:
@@ -187,6 +235,15 @@ def create_app(
                 status_code=400,
                 detail=f"Missing required webhook headers: {', '.join(missing_headers)}",
             )
+
+        if not cfg.openai_webhook_secret:
+            active_store.append_audit(
+                actor="openai_sip",
+                action="webhook.openai_sip.misconfigured",
+                target_id=None,
+                details={"reason": "missing_openai_webhook_secret"},
+            )
+            raise HTTPException(status_code=503, detail="OpenAI webhook secret not configured")
 
         client = _get_openai_client()
         try:
@@ -207,31 +264,83 @@ def create_app(
         if not call_id:
             raise HTTPException(status_code=400, detail="Missing call_id in incoming call event")
 
+        if (
+            call_id in pending_calls
+            or registry.is_active(call_id)
+            or active_store.has_intake_event("openai_sip", call_id)
+        ):
+            return {"status": "duplicate", "call_id": call_id}
+
         caller_phone = caller_phone_from_sip_headers(sip_headers)
-        _, is_dup = active_store.record_intake_event(
+        to_number = phone_from_sip_uri(sip_header_value(sip_headers, "To"))
+        is_crew_line = bool(crew_number_e164 and to_number == crew_number_e164)
+
+        if active_store.is_blocked(caller_phone):
+            await reject_call(client, call_id)
+            active_store.record_intake_event(
+                IntakeEvent(
+                    source="openai_sip",
+                    external_id=call_id,
+                    caller_phone=caller_phone,
+                    payload={"call_id": call_id, "outcome": "blocked"},
+                )
+            )
+            active_store.append_audit(
+                actor=caller_phone or "unknown",
+                action="webhook.openai_sip.rejected_blocked",
+                target_id=call_id,
+                details={},
+            )
+            return {"status": "rejected", "call_id": call_id}
+
+        if is_crew_line and active_store.get_active_worker(caller_phone) is None:
+            await reject_call(client, call_id)
+            active_store.record_intake_event(
+                IntakeEvent(
+                    source="openai_sip",
+                    external_id=call_id,
+                    caller_phone=caller_phone,
+                    payload={"call_id": call_id, "outcome": "unauthorized_crew_line"},
+                )
+            )
+            active_store.append_audit(
+                actor=caller_phone or "unknown",
+                action="webhook.openai_sip.rejected_crew_line",
+                target_id=call_id,
+                details={"to_number": to_number},
+            )
+            return {"status": "rejected", "call_id": call_id}
+
+        pending_calls.add(call_id)
+        try:
+            payload = await build_accept_payload(
+                tool_ctx,
+                caller_phone,
+                call_id=call_id,
+                openai_client=client,
+                crew_line=is_crew_line,
+            )
+            accepted = await accept_call(client, call_id, payload)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Failed to accept SIP call") from exc
+        finally:
+            pending_calls.discard(call_id)
+
+        active_store.record_intake_event(
             IntakeEvent(
                 source="openai_sip",
                 external_id=call_id,
                 caller_phone=caller_phone,
-                payload={"call_id": call_id, "event_type": event_type},
+                payload={"call_id": call_id, "accepted": accepted, "crew_line": is_crew_line},
             )
         )
-        if is_dup or registry.is_active(call_id):
-            return {"status": "duplicate", "call_id": call_id}
-
-        payload = await build_accept_payload(tool_ctx, caller_phone)
-        accepted = await accept_call(client, call_id, payload)
         if not accepted:
             return {"status": "stale_call_ignored", "call_id": call_id}
 
         started = registry.register(
             call_id,
-            lambda: active_observer(call_id, tool_ctx, caller_phone),
+            lambda: active_observer(call_id, tool_ctx, caller_phone, is_crew_line),
         )
-        await asyncio.sleep(0)
         return {"status": "accepted" if started else "duplicate", "call_id": call_id}
 
     return fastapi_app
-
-
-app = create_app()

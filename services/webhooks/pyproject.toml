@@ -10,11 +10,10 @@ requires-python = ">=3.12"
 dependencies = [
     "tlp-core",
     "tlp-openai-sip",
-    "fastapi>=0.115.0",
-    "uvicorn[standard]>=0.32.0",
-    "openai>=1.99.0",
-    "python-dotenv>=1.0.1",
-    "python-multipart>=0.0.18",
+    "fastapi>=0.168.1",
+    "uvicorn[standard]>=0.57.0",
+    "openai>=3.69.1,<4",
+    "python-dotenv>=1.2.4",
 ]
 
 [tool.hatch.build.targets.wheel]

@@ -5,13 +5,20 @@ Live OAuth credentials and external API calls remain gated until separately appr
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol
 
 from tlp_core.models import AvailabilitySlot, JobStatusSummary
 
 
+@dataclass(frozen=True)
+class JobRecord:
+    summary: JobStatusSummary
+    customer_phone_e164: str
+
+
 class JobberAdapter(Protocol):
-    def lookup_job_status(self, job_reference: str, caller_phone: str) -> JobStatusSummary | None:
+    def lookup_job(self, job_reference: str) -> JobRecord | None:
         ...
 
 
@@ -23,24 +30,29 @@ class CalendarAdapter(Protocol):
 class StubJobberAdapter:
     """Deterministic in-memory Jobber stub for unit tests and local development."""
 
-    def __init__(self, jobs: dict[str, JobStatusSummary] | None = None) -> None:
-        self._jobs: dict[str, JobStatusSummary] = jobs or {
-            "TLP-1042": JobStatusSummary(
-                job_reference="TLP-1042",
-                status="scheduled",
-                scheduled_window="Thursday 09:00-12:00",
-                next_step="Brick chimney repointing crew arrives Thursday morning.",
+    def __init__(self, jobs: dict[str, JobRecord] | None = None) -> None:
+        self._jobs: dict[str, JobRecord] = jobs or {
+            "TLP-1042": JobRecord(
+                summary=JobStatusSummary(
+                    job_reference="TLP-1042",
+                    status="scheduled",
+                    scheduled_window="Thursday 09:00-12:00",
+                    next_step="Brick chimney repointing crew arrives Thursday morning.",
+                ),
+                customer_phone_e164="+14165550123",
             ),
-            "TLP-1088": JobStatusSummary(
-                job_reference="TLP-1088",
-                status="awaiting_quote_approval",
-                scheduled_window=None,
-                next_step="Estimate sent by email; office will schedule once approved.",
+            "TLP-1088": JobRecord(
+                summary=JobStatusSummary(
+                    job_reference="TLP-1088",
+                    status="awaiting_quote_approval",
+                    scheduled_window=None,
+                    next_step="Estimate sent by email; office will schedule once approved.",
+                ),
+                customer_phone_e164="+14165550144",
             ),
         }
 
-    def lookup_job_status(self, job_reference: str, caller_phone: str) -> JobStatusSummary | None:
-        del caller_phone  # Phone matching enforced when live Jobber client lookup is wired.
+    def lookup_job(self, job_reference: str) -> JobRecord | None:
         key = job_reference.strip().upper()
         return self._jobs.get(key)
 
