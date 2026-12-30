@@ -1,0 +1,174 @@
+from __future__ import annotations
+
+import pytest
+
+from tlp_core.models import IntakeEvent, JobStatusSummary
+from tlp_core.security import (
+    MAX_WEBHOOK_BYTES,
+    PayloadTooLargeError,
+    check_raw_body_size,
+    compute_twilio_signature,
+    normalize_phone_e164,
+    sign_oauth_state,
+    verify_oauth_state,
+    verify_twilio_signature,
+)
+from tlp_core.store import Store, compute_content_hash
+from tlp_core.tools import (
+    TOOL_NAMES,
+    TLPToolContext,
+    check_availability,
+    create_quote_request,
+    log_crew_update_draft,
+    lookup_job_status,
+    request_office_transfer,
+)
+
+
+def _make_ctx() -> TLPToolContext:
+    store = Store(":memory:")
+    store.upsert_worker("+14165550199", "Marco", role="mason", active=True)
+    return TLPToolContext(store=store, office_transfer_target="tel:+14165550100")
+
+
+def test_tool_names_contract_and_no_ledger_post_methods() -> None:
+    assert TOOL_NAMES == (
+        "create_quote_request",
+        "check_availability",
+        "lookup_job_status",
+        "log_crew_update_draft",
+        "request_office_transfer",
+    )
+    store_methods = [name for name in dir(Store) if not name.startswith("_")]
+    for forbidden in ("post", "approve", "invoice", "ledger", "qbo"):
+        assert not any(forbidden in method.lower() for method in store_methods)
+
+    job_fields = set(JobStatusSummary.model_fields.keys())
+    for forbidden_field in ("cost", "subcontractor_cost", "rate", "margin", "price", "invoice"):
+        assert forbidden_field not in job_fields
+
+
+def test_create_quote_request_persists_draft_and_audit() -> None:
+    ctx = _make_ctx()
+    result = create_quote_request(
+        ctx,
+        caller_name="Alex Homeowner",
+        caller_phone="(416) 555-0123",
+        service_address="123 Brick Lane, Toronto",
+        project_summary="Chimney crown repair and tuckpointing",
+        preferred_window="Next Tuesday morning",
+    )
+    assert result["ok"] is True
+    assert result["state"] == "pending_office_review"
+
+    draft = ctx.store.get_draft(result["draft_id"])
+    assert draft is not None
+    assert draft.draft_type == "quote_request"
+    assert draft.created_by_phone == "+14165550123"
+    assert draft.content_hash == compute_content_hash(draft.payload)
+
+    audits = ctx.store.list_audit_events()
+    assert len(audits) == 1
+    assert audits[0].action == "tool.create_quote_request"
+    assert audits[0].target_id == result["draft_id"]
+
+
+def test_check_availability_and_lookup_job_status() -> None:
+    ctx = _make_ctx()
+    avail = check_availability(ctx, date_hint="2026-05-05")
+    assert avail["ok"] is True
+    assert len(avail["slots"]) == 2
+
+    found = lookup_job_status(ctx, job_reference="tlp-1042", caller_phone="+14165550123")
+    assert found["ok"] is True
+    assert found["job"]["job_reference"] == "TLP-1042"
+    assert "cost" not in found["job"]
+
+    missing = lookup_job_status(ctx, job_reference="TLP-9999", caller_phone="+14165550123")
+    assert missing["ok"] is False
+    assert missing["error"] == "job_not_found"
+
+
+def test_log_crew_update_draft_enforces_worker_allowlist() -> None:
+    ctx = _make_ctx()
+    denied = log_crew_update_draft(
+        ctx,
+        worker_phone="+14165559999",
+        job_reference="TLP-1042",
+        summary="Finished chimney cap",
+        hours_reported=4.5,
+    )
+    assert denied["ok"] is False
+    assert denied["error"] == "unauthorized_worker"
+
+    allowed = log_crew_update_draft(
+        ctx,
+        worker_phone="416-555-0199",
+        job_reference="tlp-1042",
+        summary="Repointed east chimney face",
+        hours_reported=6.0,
+        materials_note="3 bags Type N mortar",
+    )
+    assert allowed["ok"] is True
+    assert allowed["state"] == "pending_office_review"
+    assert allowed["worker_name"] == "Marco"
+
+    audits = ctx.store.list_audit_events()
+    assert [a.action for a in audits] == [
+        "tool.log_crew_update_draft.denied",
+        "tool.log_crew_update_draft",
+    ]
+
+
+def test_request_office_transfer_logs_summary() -> None:
+    ctx = _make_ctx()
+    result = request_office_transfer(
+        ctx,
+        caller_phone="+14165550144",
+        caller_name="Jordan",
+        reason="Active water leak around flashing",
+        urgency="urgent",
+    )
+    assert result["ok"] is True
+    assert result["target_uri"] == "tel:+14165550100"
+    draft = ctx.store.get_draft(result["transfer_id"])
+    assert draft is not None
+    assert draft.draft_type == "office_transfer"
+
+
+def test_intake_event_idempotency() -> None:
+    store = Store(":memory:")
+    event = IntakeEvent(
+        source="twilio_sms",
+        external_id="SM1234567890",
+        caller_phone="4165550199",
+        payload={"Body": "Done on site"},
+    )
+    first_id, first_dup = store.record_intake_event(event)
+    second_id, second_dup = store.record_intake_event(event)
+    assert first_dup is False
+    assert second_dup is True
+    assert first_id == second_id
+
+
+def test_twilio_signature_and_oauth_state_and_body_cap() -> None:
+    url = "https://tlp-dev.5dlabs.ai/webhooks/twilio/sms"
+    params = {"From": "+14165550199", "Body": "Hello", "MessageSid": "SM123"}
+    token = "test-twilio-token"
+    sig = compute_twilio_signature(url, params, token)
+
+    assert verify_twilio_signature(url, params, sig, token) is True
+    assert verify_twilio_signature(url, params, "bad-sig", token) is False
+    assert verify_twilio_signature(url, params, None, token) is False
+
+    secret = "oauth-test-secret"
+    state = sign_oauth_state("jobber", secret, ttl_seconds=60, now=1_700_000_000)
+    assert verify_oauth_state(state, "jobber", secret, now=1_700_000_030) is True
+    assert verify_oauth_state(state, "qbo", secret, now=1_700_000_030) is False
+    assert verify_oauth_state(state, "jobber", secret, now=1_700_000_061) is False
+    assert verify_oauth_state(state + "tamper", "jobber", secret, now=1_700_000_030) is False
+
+    assert normalize_phone_e164("416-555-0199") == "+14165550199"
+    check_raw_body_size(b"x" * MAX_WEBHOOK_BYTES)
+    with pytest.raises(PayloadTooLargeError):
+        check_raw_body_size(b"x" * (MAX_WEBHOOK_BYTES + 1))

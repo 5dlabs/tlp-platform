@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tlp-webhooks"
+version = "0.1.0"
+description = "Always-on FastAPI webhook and OAuth callback service for Three Little Pigs Masonry."
+requires-python = ">=3.12"
+dependencies = [
+    "tlp-core",
+    "tlp-openai-sip",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "openai>=1.99.0",
+    "python-dotenv>=1.0.1",
+    "python-multipart>=0.0.18",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tlp_webhooks"]

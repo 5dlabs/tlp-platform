@@ -1,0 +1,43 @@
+[project]
+name = "tlp-platform"
+version = "0.1.0"
+description = "Three Little Pigs Masonry unified Python monorepo: shared tlp_core tools, FastAPI webhooks, and LiveKit vs OpenAI Native SIP voice contenders."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "tlp-core",
+    "tlp-webhooks",
+    "tlp-livekit-agent",
+    "tlp-openai-sip",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+    "httpx>=0.27.0",
+]
+
+[tool.uv.workspace]
+members = [
+    "packages/tlp_core",
+    "services/webhooks",
+    "agents/livekit",
+    "agents/openai_sip",
+]
+
+[tool.uv.sources]
+tlp-core = { workspace = true }
+tlp-webhooks = { workspace = true }
+tlp-livekit-agent = { workspace = true }
+tlp-openai-sip = { workspace = true }
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = [
+    "packages/tlp_core/tests",
+    "services/webhooks/tests",
+    "agents/livekit/tests",
+    "agents/openai_sip/tests",
+]

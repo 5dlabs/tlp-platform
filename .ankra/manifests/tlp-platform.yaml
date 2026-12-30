@@ -1,0 +1,72 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: tlp-platform
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tlp-platform
+  namespace: tlp-platform
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tlp-platform
+  template:
+    metadata:
+      labels:
+        app: tlp-platform
+    spec:
+      imagePullSecrets:
+        - name: ankra-registry-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: tlp-platform
+          image: registry.ankra.cloud/REPLACE_ORG/ankra-ci/tlp-platform:REPLACE_TAG
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+              name: http
+          env:
+            - name: HOST
+              value: "0.0.0.0"
+            - name: PORT
+              value: "8000"
+            - name: PUBLIC_BASE_URL
+              value: "https://tlp-dev.5dlabs.ai"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 5
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tlp-platform
+  namespace: tlp-platform
+spec:
+  type: ClusterIP
+  selector:
+    app: tlp-platform
+  ports:
+    - name: http
+      port: 8000
+      targetPort: 8000

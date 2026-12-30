@@ -1,0 +1,17 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tlp-livekit-agent"
+version = "0.1.0"
+description = "Contender A: LiveKit Agents Python voice agent for Three Little Pigs Masonry."
+requires-python = ">=3.12"
+dependencies = [
+    "tlp-core",
+    "livekit-agents>=1.0.0",
+    "livekit-api>=1.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tlp_livekit_agent"]
