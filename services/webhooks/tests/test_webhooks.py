@@ -186,6 +186,16 @@ def test_twilio_sms_security_validation_blocklist_and_repeated_keys() -> None:
     # Oversized body via Content-Length pre-check -> 413
     assert client.post("/webhooks/twilio/sms", content=b"x", headers={"Content-Length": str(MAX_WEBHOOK_BYTES + 1)}).status_code == 413
 
+    # SMS with explicit job reference and hours parses into draft payload
+    parsed_params = {"From": "+14165550199", "Body": "TLP-1042 chimney cap done, 5.5 hrs", "MessageSid": "SM_PARSED"}
+    parsed_sig = compute_twilio_signature(url, parsed_params, cfg.twilio_auth_token)
+    assert client.post("/webhooks/twilio/sms", content=urlencode(parsed_params), headers={"X-Twilio-Signature": parsed_sig}).status_code == 200
+    parsed_audit = next(a for a in store.list_audit_events() if a.details.get("job_reference") == "TLP-1042")
+    parsed_draft = store.get_draft(parsed_audit.target_id or "")
+    assert parsed_draft is not None
+    assert parsed_draft.payload["job_reference"] == "TLP-1042"
+    assert parsed_draft.payload["hours_reported"] == 5.5
+
 
 def test_openai_sip_webhook_typed_event_retry_after_error_blocklist_and_crew_line() -> None:
     cfg = _make_settings()

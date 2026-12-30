@@ -105,3 +105,127 @@ class AuditEvent(BaseModel):
     target_id: str | None
     details: dict[str, Any]
     created_at: str
+
+
+# Phase 2 operational models (still zero second financial ledger).
+
+DraftState = Literal[
+    "draft",
+    "pending_office_review",
+    "conflict_flagged",
+    "approved",
+    "posting",
+    "posted",
+    "failed_retryable",
+    "blocked_closed_period",
+]
+
+ExtendedDraftType = Literal[
+    "quote_request",
+    "crew_update",
+    "office_transfer",
+    "job_create",
+    "bill",
+    "purchase",
+    "deposit_payment",
+    "invoice",
+    "labour_hours",
+    "receipt_expense",
+    "annotated_photo",
+    "customer_email",
+]
+
+QuotaMode = Literal[
+    "normal",
+    "alert",
+    "pause_background_sync",
+    "reserve_approved_writes_only",
+]
+
+
+class JobCardBudget(BaseModel):
+    """Internal 6-category expense budget stored alongside jobs (never customer-facing)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    materials: float = Field(default=0.0, ge=0.0)
+    employee_labour: float = Field(default=0.0, ge=0.0)
+    subcontractors: float = Field(default=0.0, ge=0.0)
+    equipment_rentals: float = Field(default=0.0, ge=0.0)
+    disposal_trucking: float = Field(default=0.0, ge=0.0)
+    other_job_expenses: float = Field(default=0.0, ge=0.0)
+
+
+class JobRecordModel(BaseModel):
+    """Operational job metadata and 6-category cost budget (actuals remain in QuickBooks)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    job_number: str = Field(min_length=1, max_length=64)
+    customer_id: str = Field(default="", max_length=120)
+    customer_phone_e164: str = Field(default="", max_length=32)
+    work_type: str = Field(default="masonry", max_length=80)
+    qbo_entity_id: str | None = Field(default=None, max_length=120)
+    qbo_entity_type: Literal["sub_customer", "project"] = "sub_customer"
+    contract_amount_net: float = Field(default=0.0, ge=0.0)
+    budgets: JobCardBudget = Field(default_factory=JobCardBudget)
+    status: str = Field(default="open", max_length=64)
+    scheduled_window: str | None = Field(default=None, max_length=120)
+    next_step: str = Field(default="", max_length=240)
+
+
+class CoaMapping(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    qbo_account_id: str = Field(min_length=1, max_length=120)
+    category: str = Field(min_length=1, max_length=80)
+
+
+class QuotaStatus(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    core_calls: int = Field(ge=0)
+    coreplus_calls: int = Field(ge=0)
+    monthly_limit: int = Field(gt=0)
+    utilization_pct: float = Field(ge=0.0)
+    mode: QuotaMode
+
+
+class SmsParsedCrewUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_reference: str = Field(min_length=1, max_length=120)
+    summary: str = Field(min_length=1, max_length=1000)
+    hours_reported: float | None = Field(default=None, ge=0.0, le=24.0)
+    materials_note: str | None = Field(default=None, max_length=500)
+    needs_clarification: bool = False
+
+
+class ReceiptExpenseDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    vendor: str = Field(min_length=1, max_length=160)
+    expense_date: str = Field(min_length=8, max_length=32)
+    total_amount: float = Field(ge=0.0)
+    hst_amount: float | None = Field(default=None, ge=0.0)
+    category: str = Field(default="materials", max_length=80)
+    job_reference: str | None = Field(default=None, max_length=120)
+    image_sha256: str = Field(min_length=8, max_length=64)
+
+
+class AnnotatedPhotoDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    original_ref: str = Field(min_length=1, max_length=500)
+    instruction: str = Field(min_length=3, max_length=1000)
+    annotated_ref: str = Field(min_length=1, max_length=500)
+    job_reference: str | None = Field(default=None, max_length=120)
+
+
+class CustomerEmailDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    job_number: str = Field(min_length=1, max_length=64)
+    template_type: str = Field(min_length=1, max_length=80)
+    subject: str = Field(min_length=1, max_length=200)
+    body_summary: str = Field(min_length=3, max_length=2000)

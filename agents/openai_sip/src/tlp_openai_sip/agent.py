@@ -19,7 +19,6 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Any, Literal
 
-from agents import GuardrailFunctionOutput, OutputGuardrail, RunContextWrapper
 from agents.decorators import tool
 from agents.extensions.handoff_prompt import RECOMMENDED_PROMPT_PREFIX
 from agents.realtime import (
@@ -42,6 +41,12 @@ from tlp_core.tools import (
     log_crew_update_draft,
     lookup_job_status,
     request_office_transfer,
+)
+from tlp_openai_sip.guardrails import (
+    SENSITIVE_LEAK_RE as _SENSITIVE_LEAK_RE,
+    draft_only_tool_input_guardrail,
+    scrub_sensitive_tool_output_guardrail,
+    sensitive_leak_guardrail,
 )
 
 logger = logging.getLogger("tlp_openai_sip")
@@ -70,16 +75,7 @@ SESSION_SETTINGS: RealtimeSessionModelSettings = {
     "turn_detection": DEFAULT_TURN_DETECTION,
 }
 
-_SENSITIVE_LEAK_RE = re.compile(
-    r"(sk-(?:proj-)?[A-Za-z0-9_-]{16,}"
-    r"|sub-?contractors?\s+(?:cost|rate|pay|wage)s?"
-    r"|(?:our|internal|the)\s+(?:margin|markup)"
-    r"|pay\s+(?:the\s+)?subs"
-    r"|cost\s+breakdown"
-    r"|bearer\s+\S{12,}"
-    r"|openai_api_key|twilio_auth_token|webhook_secret|oauth_state_secret)",
-    re.IGNORECASE,
-)
+# Guardrails centralized in tlp_openai_sip.guardrails.
 
 
 def validate_sip_turn_detection(turn_detection: Mapping[str, Any] | None) -> None:
@@ -146,23 +142,7 @@ def caller_phone_from_sip_headers(
     return ""
 
 
-async def _check_sensitive_leak(
-    _ctx: RunContextWrapper[Any],
-    _agent: Any,
-    output: Any,
-) -> GuardrailFunctionOutput:
-    text = output if isinstance(output, str) else str(output)
-    tripped = bool(_SENSITIVE_LEAK_RE.search(text))
-    return GuardrailFunctionOutput(
-        output_info={"reason": "sensitive_content_blocked" if tripped else "ok"},
-        tripwire_triggered=tripped,
-    )
-
-
-sensitive_leak_guardrail = OutputGuardrail(
-    guardrail_function=_check_sensitive_leak,
-    name="tlp_sensitive_leak_guardrail",
-)
+# sensitive_leak_guardrail is imported from tlp_openai_sip.guardrails.
 
 
 def build_agents(
@@ -178,7 +158,11 @@ def build_agents(
     trusted_phone = normalize_phone_e164(caller_phone)
     is_worker = ctx.store.get_active_worker(trusted_phone) is not None
 
-    @tool(name_override="create_quote_request")
+    @tool(
+        name_override="create_quote_request",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
     def create_quote_request_tool(
         caller_name: str,
         service_address: str,
@@ -195,12 +179,20 @@ def build_agents(
             preferred_window=preferred_window,
         )
 
-    @tool(name_override="check_availability")
+    @tool(
+        name_override="check_availability",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
     def check_availability_tool(date_hint: str | None = None) -> dict[str, Any]:
         """Check upcoming estimator visit windows."""
         return check_availability(ctx, date_hint=date_hint, actor=trusted_phone or "caller")
 
-    @tool(name_override="lookup_job_status")
+    @tool(
+        name_override="lookup_job_status",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
     def lookup_job_status_tool(job_reference: str) -> dict[str, Any]:
         """Look up read-only customer-safe status for an existing masonry job."""
         return lookup_job_status(
@@ -209,7 +201,11 @@ def build_agents(
             caller_phone=trusted_phone or "caller",
         )
 
-    @tool(name_override="log_crew_update_draft")
+    @tool(
+        name_override="log_crew_update_draft",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
     def log_crew_update_draft_tool(
         job_reference: str,
         summary: str,
@@ -226,7 +222,11 @@ def build_agents(
             materials_note=materials_note,
         )
 
-    @tool(name_override="request_office_transfer")
+    @tool(
+        name_override="request_office_transfer",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
     async def request_office_transfer_tool(
         reason: str,
         caller_name: str | None = None,
@@ -403,6 +403,33 @@ async def reject_call(
         raise
 
 
+async def hangup_call(client: AsyncOpenAI, call_id: str) -> bool:
+    """End an active OpenAI SIP call via client.realtime.calls.hangup. Treats 404 as no-op."""
+    try:
+        await client.realtime.calls.hangup(call_id)
+        return True
+    except NotFoundError:
+        logger.info("Ignoring stale/already-closed SIP call_id=%s on hangup (404)", call_id)
+        return False
+    except APIStatusError as exc:
+        if exc.status_code == 404:
+            logger.info("Ignoring stale/already-closed SIP call_id=%s on hangup (404)", call_id)
+            return False
+        raise
+
+
+async def create_outbound_call(
+    client: AsyncOpenAI,
+    *,
+    sdp: str,
+    session_payload: dict[str, Any] | None = None,
+) -> Any:
+    """Initiate an outbound OpenAI Realtime SIP call via client.realtime.calls.create."""
+    if session_payload is not None:
+        return await client.realtime.calls.create(sdp=sdp, session=session_payload)  # type: ignore[arg-type]
+    return await client.realtime.calls.create(sdp=sdp)
+
+
 async def observe_call(
     call_id: str,
     ctx: TLPToolContext,
@@ -484,6 +511,8 @@ __all__ = [
     "build_accept_payload",
     "build_agents",
     "caller_phone_from_sip_headers",
+    "create_outbound_call",
+    "hangup_call",
     "observe_call",
     "phone_from_sip_uri",
     "registered_tool_names",

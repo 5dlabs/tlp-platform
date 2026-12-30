@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from openai import AsyncOpenAI, InvalidWebhookSignatureError
 from pydantic import ValidationError
 
-from tlp_core.models import IntakeEvent
+from tlp_core.models import IntakeEvent, SmsParsedCrewUpdate
 from tlp_core.security import (
     MAX_WEBHOOK_BYTES,
     normalize_phone_e164,
@@ -29,12 +29,14 @@ from tlp_openai_sip.agent import (
     reject_call,
     sip_header_value,
 )
+from tlp_openai_sip.multimodal import extract_sms_crew_update
 from tlp_webhooks.settings import WebhookSettings
 
 REQUIRED_OPENAI_WEBHOOK_HEADERS = ("webhook-id", "webhook-timestamp", "webhook-signature")
 EMPTY_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
 
 ObserverFn = Callable[[str, TLPToolContext, str, bool], Awaitable[None]]
+SmsParserFn = Callable[[str], SmsParsedCrewUpdate]
 
 
 async def _read_capped_body(request: Request, max_bytes: int = MAX_WEBHOOK_BYTES) -> bytes:
@@ -86,6 +88,7 @@ def create_app(
     openai_client: AsyncOpenAI | None = None,
     call_registry: CallRegistry | None = None,
     observer: ObserverFn | None = None,
+    sms_parser: SmsParserFn | None = None,
 ) -> FastAPI:
     cfg = settings or WebhookSettings.from_env()
     active_store = store or Store(cfg.db_path)
@@ -97,6 +100,7 @@ def create_app(
         office_transfer_target=cfg.office_transfer_target,
     )
     registry = call_registry or CallRegistry()
+    active_sms_parser: SmsParserFn = sms_parser or extract_sms_crew_update
     pending_calls: set[str] = set()
     crew_number_e164 = normalize_phone_e164(cfg.crew_phone_number) if cfg.crew_phone_number else ""
 
@@ -210,11 +214,14 @@ def create_app(
 
         if body_text:
             try:
+                parsed = active_sms_parser(body_text)
                 log_crew_update_draft(
                     tool_ctx,
                     worker_phone=from_phone,
-                    job_reference="SMS-UNASSIGNED",
-                    summary=body_text[:1000],
+                    job_reference=parsed.job_reference,
+                    summary=parsed.summary[:1000],
+                    hours_reported=parsed.hours_reported,
+                    materials_note=parsed.materials_note,
                 )
             except ValidationError as exc:
                 active_store.append_audit(
