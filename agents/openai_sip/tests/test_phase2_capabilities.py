@@ -16,6 +16,7 @@ from agents.tool_context import ToolContext
 from agents.tool_guardrails import ToolInputGuardrailData, ToolOutputGuardrailData
 from openai import NotFoundError
 
+from tlp_core.access import Principal
 from tlp_core.store import Store
 from tlp_core.surreal_store import SurrealStore
 from tlp_core.tools import TLPToolContext
@@ -37,6 +38,7 @@ from tlp_openai_sip.multimodal import (
     build_office_assistant_agent,
     build_photo_annotation_agent,
     build_receipt_ocr_agent,
+    build_routed_office_agent,
     build_sms_parser_agent,
     extract_and_save_annotated_photos,
     extract_sms_crew_update,
@@ -268,7 +270,7 @@ async def test_multimodal_agents_and_isolated_vm_boundary() -> None:
 
     office = build_office_assistant_agent(
         ctx,
-        trusted_actor_phone="+14165550100",
+        principal=Principal("+14165550100", "office"),
         vector_store_ids=["vs_tlp_1"],
         enable_web_search=True,
         enable_code_interpreter=True,
@@ -288,6 +290,52 @@ async def test_multimodal_agents_and_isolated_vm_boundary() -> None:
     e_obj = _json.loads(e_res) if isinstance(e_res, str) else e_res
     email_draft = store.get_draft(e_obj["draft_id"])
     assert email_draft is not None and email_draft.draft_type == "customer_email"
+
+
+def test_build_routed_office_agent_prunes_and_enforces_roles() -> None:
+    store = Store(":memory:")
+    try:
+        ctx = TLPToolContext(store=store)
+        office_p = Principal("+14165550111", "office")
+        crew_p = Principal("+14165550199", "crew")
+
+        # Office principal + overdue invoice utterance -> only draft_invoice_reminder
+        agent, dispatch = build_routed_office_agent(
+            ctx,
+            principal=office_p,
+            raw_utterance="overdue invoice for TLP-1001",
+            enable_web_search=False,
+            enable_code_interpreter=False,
+        )
+        assert dispatch.route == "invoicing"
+        assert dispatch.raw_utterance == "overdue invoice for TLP-1001"
+        assert {getattr(t, "name", "") for t in agent.tools} == {"draft_invoice_reminder"}
+
+        # Crew principal -> no Phase 4 office tools
+        crew_agent, crew_dispatch = build_routed_office_agent(
+            ctx,
+            principal=crew_p,
+            raw_utterance="overdue invoice for TLP-1001",
+            enable_web_search=False,
+            enable_code_interpreter=False,
+        )
+        assert crew_dispatch.route == "escalate"
+        assert crew_dispatch.escalate_to_office is True
+        assert crew_agent.tools == []
+
+        # Ambiguous utterance -> escalate with no domain tools
+        esc_agent, esc_dispatch = build_routed_office_agent(
+            ctx,
+            principal=office_p,
+            raw_utterance="hi",
+            enable_web_search=False,
+            enable_code_interpreter=False,
+        )
+        assert esc_dispatch.route == "escalate"
+        assert esc_dispatch.escalate_to_office is True
+        assert esc_agent.tools == []
+    finally:
+        store.close()
 
 
 def test_audit_tracing_processor_redacts_transcripts_by_default() -> None:

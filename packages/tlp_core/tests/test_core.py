@@ -42,6 +42,10 @@ def test_tool_names_contract_and_no_ledger_post_methods() -> None:
         "lookup_job_status",
         "log_crew_update_draft",
         "request_office_transfer",
+        "check_service_area_and_scope",
+        "log_after_hours_callback",
+        "list_my_jobs_today",
+        "log_crew_hours_draft",
     )
     store_methods = [name for name in dir(Store) if not name.startswith("_")]
     for forbidden in ("post", "approve", "invoice", "ledger", "qbo"):

@@ -27,6 +27,10 @@ TOOL_NAMES: tuple[str, ...] = (
     "lookup_job_status",
     "log_crew_update_draft",
     "request_office_transfer",
+    "check_service_area_and_scope",
+    "log_after_hours_callback",
+    "list_my_jobs_today",
+    "log_crew_hours_draft",
 )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 import hashlib
 import re
 from typing import Any, Literal
@@ -18,12 +19,25 @@ from agents import (
 from agents.decorators import tool
 from agents.mcp import MCPServer
 
+from tlp_core.access import Principal, TOOL_ROLES
 from tlp_core.models import (
     AnnotatedPhotoDraft,
     CustomerEmailDraft,
     IntakeEvent,
     ReceiptExpenseDraft,
     SmsParsedCrewUpdate,
+)
+from tlp_core.phase4_tools import (
+    RoutedDispatch,
+    attach_customer_photo,
+    crew_assign_job,
+    crew_get_schedule,
+    draft_invoice_reminder,
+    generate_daily_brief,
+    generate_estimate_document,
+    place_customer_callback,
+    route_with_decision_model,
+    send_customer_sms_link,
 )
 from tlp_core.security import normalize_phone_e164
 from tlp_core.tools import TLPToolContext, _draft_attr
@@ -301,15 +315,17 @@ def build_photo_annotation_agent(ctx: TLPToolContext) -> Agent[Any]:
 def build_office_assistant_agent(
     ctx: TLPToolContext,
     *,
-    trusted_actor_phone: str = "office",
+    principal: Principal,
+    allowed_tools: Sequence[str] | None = None,
+    intent_framing: str = "",
     vector_store_ids: list[str] | None = None,
     enable_web_search: bool = True,
     enable_code_interpreter: bool = True,
     vm_endpoint_url: str | None = None,
     mcp_servers: list[MCPServer] | None = None,
 ) -> Agent[Any]:
-    """Office assistant for David/Barbara combining hosted tools, optional VM ComputerTool, MCP, and approvals."""
-    bound_actor = normalize_phone_e164(trusted_actor_phone) or trusted_actor_phone.strip() or "office"
+    """Office assistant for David/Barbara combining role-filtered Phase 4 tools, hosted tools, VM, and MCP."""
+    bound_actor = principal.phone_e164 or principal.role
 
     @tool(
         name_override="propose_customer_email_draft",
@@ -333,7 +349,7 @@ def build_office_assistant_agent(
         record = ctx.store.create_draft(
             draft_type="customer_email",
             payload=draft_data.model_dump(),
-            created_by_phone=bound_actor,
+            created_by_phone=principal.phone_e164,
             audit_actor=bound_actor,
             audit_action="tool.propose_customer_email_draft",
         )
@@ -343,7 +359,185 @@ def build_office_assistant_agent(
             "state": _draft_attr(record, "state"),
         }
 
-    tools: list[Any] = [propose_customer_email_draft]
+    @tool(
+        name_override="crew_assign_job",
+        needs_approval=True,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def crew_assign_job_tool(
+        worker_phone: str,
+        job_reference: str,
+        work_date: str,
+        start_time: str,
+        materials_note: str = "",
+    ) -> dict[str, Any]:
+        """Create a crew dispatch assignment draft for a specific worker, job, date, and start time."""
+        return crew_assign_job(
+            ctx,
+            principal=principal,
+            worker_phone=worker_phone,
+            job_reference=job_reference,
+            work_date=work_date,
+            start_time=start_time,
+            materials_note=materials_note,
+        )
+
+    @tool(
+        name_override="crew_get_schedule",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def crew_get_schedule_tool(
+        work_date: str | None = None,
+        worker_phone: str | None = None,
+    ) -> dict[str, Any]:
+        """Read store-backed crew assignments filtered by date and/or worker phone."""
+        return crew_get_schedule(
+            ctx,
+            principal=principal,
+            work_date=work_date,
+            worker_phone=worker_phone,
+        )
+
+    @tool(
+        name_override="attach_customer_photo",
+        needs_approval=True,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def attach_customer_photo_tool(
+        customer_name: str,
+        service_address: str,
+        photo_ref: str,
+        job_reference: str = "",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Attach an inbound or annotated photo to a customer/address file."""
+        return attach_customer_photo(
+            ctx,
+            principal=principal,
+            customer_name=customer_name,
+            service_address=service_address,
+            photo_ref=photo_ref,
+            job_reference=job_reference,
+            note=note,
+        )
+
+    @tool(
+        name_override="generate_estimate_document",
+        needs_approval=True,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def generate_estimate_document_tool(
+        customer_name: str,
+        service_address: str,
+        work_type: str,
+        scope_notes: str,
+    ) -> dict[str, Any]:
+        """Pre-draft a client-facing estimate linked to stored customer/address photos."""
+        return generate_estimate_document(
+            ctx,
+            principal=principal,
+            customer_name=customer_name,
+            service_address=service_address,
+            work_type=work_type,
+            scope_notes=scope_notes,
+        )
+
+    @tool(
+        name_override="send_customer_sms_link",
+        needs_approval=True,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def send_customer_sms_link_tool(
+        customer_phone: str,
+        message_body: str,
+        include_photo_upload_link: bool = False,
+    ) -> dict[str, Any]:
+        """Stage an outbound customer SMS/RCS message and optional photo upload link draft."""
+        return send_customer_sms_link(
+            ctx,
+            principal=principal,
+            customer_phone=customer_phone,
+            message_body=message_body,
+            include_photo_upload_link=include_photo_upload_link,
+        )
+
+    @tool(
+        name_override="place_customer_callback",
+        needs_approval=True,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def place_customer_callback_tool(
+        customer_phone: str,
+        customer_name: str,
+        purpose: str,
+        scheduled_for: str,
+    ) -> dict[str, Any]:
+        """Stage an outbound voice callback draft for office approval."""
+        return place_customer_callback(
+            ctx,
+            principal=principal,
+            customer_phone=customer_phone,
+            customer_name=customer_name,
+            purpose=purpose,
+            scheduled_for=scheduled_for,
+        )
+
+    @tool(
+        name_override="draft_invoice_reminder",
+        needs_approval=True,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def draft_invoice_reminder_tool(
+        invoice_number: str,
+        customer_email: str,
+        balance_due: float,
+        days_overdue: int,
+    ) -> dict[str, Any]:
+        """Stage an overdue-invoice reminder draft for office approval."""
+        return draft_invoice_reminder(
+            ctx,
+            principal=principal,
+            invoice_number=invoice_number,
+            customer_email=customer_email,
+            balance_due=balance_due,
+            days_overdue=days_overdue,
+        )
+
+    @tool(
+        name_override="generate_daily_brief",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def generate_daily_brief_tool(brief_date: str | None = None) -> dict[str, Any]:
+        """Generate a role-scoped Daily Brief for the authenticated principal."""
+        return generate_daily_brief(ctx, principal=principal, brief_date=brief_date)
+
+    domain_tools: list[tuple[str, Any]] = [
+        ("propose_customer_email_draft", propose_customer_email_draft),
+        ("crew_assign_job", crew_assign_job_tool),
+        ("crew_get_schedule", crew_get_schedule_tool),
+        ("attach_customer_photo", attach_customer_photo_tool),
+        ("generate_estimate_document", generate_estimate_document_tool),
+        ("send_customer_sms_link", send_customer_sms_link_tool),
+        ("place_customer_callback", place_customer_callback_tool),
+        ("draft_invoice_reminder", draft_invoice_reminder_tool),
+        ("generate_daily_brief", generate_daily_brief_tool),
+    ]
+    allowed_set = set(allowed_tools) if allowed_tools is not None else None
+    tools: list[Any] = [
+        tool_obj
+        for name, tool_obj in domain_tools
+        if principal.role in TOOL_ROLES.get(name, frozenset())
+        and (allowed_set is None or name in allowed_set)
+    ]
+
     if vector_store_ids:
         tools.append(FileSearchTool(vector_store_ids=vector_store_ids))
     if enable_web_search:
@@ -357,13 +551,17 @@ def build_office_assistant_agent(
     if vm_endpoint_url:
         tools.append(ComputerTool(IsolatedVMComputer(vm_endpoint_url)))
 
+    instructions = (
+        "Assist David and Barbara with Three Little Pigs Masonry job summaries, supplier lookups, "
+        "report calculations, and draft customer communications. Never post directly to QuickBooks "
+        "or send emails without explicit human approval."
+    )
+    if intent_framing.strip():
+        instructions = f"{instructions}\nCurrent dispatch framing: {intent_framing.strip()}"
+
     return Agent(
         name="TLPOfficeAssistant",
-        instructions=(
-            "Assist David and Barbara with Three Little Pigs Masonry job summaries, supplier lookups, "
-            "report calculations, and draft customer communications. Never post directly to QuickBooks "
-            "or send emails without explicit human approval."
-        ),
+        instructions=instructions,
         tools=tools,
         mcp_servers=list(mcp_servers or []),
         input_guardrails=[prompt_injection_input_guardrail],
@@ -371,11 +569,45 @@ def build_office_assistant_agent(
     )
 
 
+def build_routed_office_agent(
+    ctx: TLPToolContext,
+    *,
+    principal: Principal,
+    raw_utterance: str,
+    **kwargs: Any,
+) -> tuple[Agent[Any], RoutedDispatch]:
+    """Run two-stage Decision Model dispatch and build a pruned, role-filtered office Agent.
+
+    Callers invoke the returned agent as a fresh turn via ``Runner.run(agent, dispatch.raw_utterance)``
+    so the downstream worker LLM always sees the verbatim user utterance alongside narrowed tools.
+    """
+    dispatch = route_with_decision_model(raw_utterance, principal_role=principal.role)
+    if dispatch.route == "escalate" or dispatch.escalate_to_office:
+        agent = build_office_assistant_agent(
+            ctx,
+            principal=principal,
+            allowed_tools=(),
+            intent_framing="summarize and escalate to office",
+            **kwargs,
+        )
+        return agent, dispatch
+
+    agent = build_office_assistant_agent(
+        ctx,
+        principal=principal,
+        allowed_tools=dispatch.allowed_tools,
+        intent_framing=dispatch.intent_framing,
+        **kwargs,
+    )
+    return agent, dispatch
+
+
 __all__ = [
     "IsolatedVMComputer",
     "build_office_assistant_agent",
     "build_photo_annotation_agent",
     "build_receipt_ocr_agent",
+    "build_routed_office_agent",
     "build_sms_parser_agent",
     "extract_and_save_annotated_photos",
     "extract_sms_crew_update",

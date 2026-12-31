@@ -32,6 +32,13 @@ from agents.realtime import (
 from openai import APIStatusError, AsyncOpenAI, NotFoundError
 from websockets.exceptions import ConnectionClosedError
 
+from tlp_core.access import Principal, resolve_principal
+from tlp_core.phase4_tools import (
+    check_service_area_and_scope,
+    list_my_jobs_today,
+    log_after_hours_callback,
+    log_crew_hours_draft,
+)
 from tlp_core.security import normalize_phone_e164
 from tlp_core.tools import (
     TOOL_NAMES,
@@ -156,6 +163,8 @@ def build_agents(
     """Build the 3-agent OpenAI Realtime SIP graph sharing tlp_core.tools."""
     del crew_line  # Used by starting_agent(); graph topology depends on allowlist status.
     trusted_phone = normalize_phone_e164(caller_phone)
+    resolved = resolve_principal(ctx.store, caller_phone)
+    principal = resolved if resolved is not None else Principal(trusted_phone, "customer")
     is_worker = ctx.store.get_active_worker(trusted_phone) is not None
 
     @tool(
@@ -252,6 +261,63 @@ def build_agents(
             result["sip_transferred"] = False
         return result
 
+    @tool(
+        name_override="check_service_area_and_scope",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def check_service_area_and_scope_tool(
+        postal_code: str,
+        work_description: str,
+    ) -> dict[str, Any]:
+        """Verify GTA postal prefix and masonry work type before booking an estimator visit."""
+        return check_service_area_and_scope(postal_code=postal_code, work_description=work_description)
+
+    @tool(
+        name_override="log_after_hours_callback",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def log_after_hours_callback_tool(
+        caller_name: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Save an after-hours callback task for morning office review."""
+        return log_after_hours_callback(
+            ctx,
+            principal=principal,
+            caller_name=caller_name,
+            reason=reason,
+        )
+
+    @tool(
+        name_override="list_my_jobs_today",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def list_my_jobs_today_tool() -> dict[str, Any]:
+        """Return today's assigned jobs for the allowlisted crew caller."""
+        return list_my_jobs_today(ctx, principal=principal)
+
+    @tool(
+        name_override="log_crew_hours_draft",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def log_crew_hours_draft_tool(
+        job_reference: str,
+        hours_reported: float,
+        summary: str,
+    ) -> dict[str, Any]:
+        """Log daily crew hours as an office-review draft with Toronto-date conflict detection."""
+        return log_crew_hours_draft(
+            ctx,
+            principal=principal,
+            job_reference=job_reference,
+            hours_reported=hours_reported,
+            summary=summary,
+        )
+
     triage = RealtimeAgent(
         name="TriageAgent",
         instructions=(
@@ -259,11 +325,18 @@ def build_agents(
             "You answer calls for Three Little Pigs Masonry. Be concise and warm.\n"
             "Route new quote requests or estimate scheduling to LeadIntakeAgent.\n"
             "For existing customer job status checks, use lookup_job_status. "
+            "Use check_service_area_and_scope to verify GTA service area and masonry scope. "
+            "If the office is closed or the caller wants a callback, use log_after_hours_callback. "
             "When a caller needs Barbara or Christine, use request_office_transfer.\n"
             "Never quote subcontractor costs, internal margins, or credentials, "
             "and never claim anything was posted directly to QuickBooks."
         ),
-        tools=[lookup_job_status_tool, request_office_transfer_tool],
+        tools=[
+            lookup_job_status_tool,
+            check_service_area_and_scope_tool,
+            log_after_hours_callback_tool,
+            request_office_transfer_tool,
+        ],
         output_guardrails=[sensitive_leak_guardrail],
     )
 
@@ -274,10 +347,18 @@ def build_agents(
             f"{RECOMMENDED_PROMPT_PREFIX}\n"
             "You collect new masonry quote requests for Three Little Pigs Masonry.\n"
             "Gather caller name, service address, brief project summary, and optional preferred window.\n"
-            "Use check_availability for estimator windows and create_quote_request once details are ready.\n"
+            "Use check_service_area_and_scope to confirm GTA service area and masonry scope, "
+            "check_availability for estimator windows, and create_quote_request once details are ready. "
+            "If the office is closed or the caller wants a callback, use log_after_hours_callback.\n"
             "Hand back to TriageAgent if the caller asks about an existing job."
         ),
-        tools=[create_quote_request_tool, check_availability_tool, request_office_transfer_tool],
+        tools=[
+            create_quote_request_tool,
+            check_availability_tool,
+            check_service_area_and_scope_tool,
+            log_after_hours_callback_tool,
+            request_office_transfer_tool,
+        ],
         output_guardrails=[sensitive_leak_guardrail],
     )
 
@@ -288,10 +369,17 @@ def build_agents(
             f"{RECOMMENDED_PROMPT_PREFIX}\n"
             "You log field updates from allowlisted Three Little Pigs Masonry crew members.\n"
             "Always call log_crew_update_draft — updates are saved as drafts for office review "
-            "and are never posted directly to QuickBooks. If the tool returns unauthorized_worker, "
+            "and are never posted directly to QuickBooks. "
+            "Use list_my_jobs_today to check today's assigned jobs and log_crew_hours_draft to submit daily hours drafts. "
+            "If the tool returns unauthorized_worker, "
             "politely explain that this number is not authorized and offer to transfer to the office."
         ),
-        tools=[log_crew_update_draft_tool, request_office_transfer_tool],
+        tools=[
+            log_crew_update_draft_tool,
+            list_my_jobs_today_tool,
+            log_crew_hours_draft_tool,
+            request_office_transfer_tool,
+        ],
         output_guardrails=[sensitive_leak_guardrail],
     )
 

@@ -32,6 +32,13 @@ from livekit.agents.voice.agent_session import VoiceActivityVideoSampler
 from livekit.plugins import noise_cancellation
 from livekit.protocol import sip as proto_sip
 
+from tlp_core.access import Principal, resolve_principal
+from tlp_core.phase4_tools import (
+    check_service_area_and_scope as core_check_service_area_and_scope,
+    list_my_jobs_today as core_list_my_jobs_today,
+    log_after_hours_callback as core_log_after_hours_callback,
+    log_crew_hours_draft as core_log_crew_hours_draft,
+)
 from tlp_core.security import normalize_phone_e164
 from tlp_core.store import Store
 from tlp_core.surreal_store import SurrealStore
@@ -71,6 +78,13 @@ class TLPLiveKitUserData:
     room_name: str = ""
     sip_participant_identity: str = ""
     livekit_api: Any | None = None
+
+
+def _session_principal(userdata: TLPLiveKitUserData) -> Principal:
+    resolved = resolve_principal(userdata.tool_ctx.store, userdata.caller_phone)
+    if resolved is not None:
+        return resolved
+    return Principal(normalize_phone_e164(userdata.caller_phone), "customer")
 
 
 TLPRunContext = RunContext[TLPLiveKitUserData]
@@ -165,6 +179,8 @@ class TriageAgent(Agent):
                 "Route new masonry quote requests or estimate scheduling to LeadIntakeAgent, "
                 "and route field crew job updates to CrewUpdateAgent. "
                 "For existing customer job status checks, use lookup_job_status. "
+                "Use check_service_area_and_scope to verify GTA service area and masonry scope. "
+                "If the office is closed or the caller wants a callback, use log_after_hours_callback. "
                 "When a caller needs Barbara or Christine, use request_office_transfer. "
                 "When a web or mobile caller shares live video of masonry damage (such as a chimney, "
                 "parging, retaining wall, or brick steps), briefly describe what you observe and "
@@ -194,6 +210,42 @@ class TriageAgent(Agent):
             )
         except Exception as exc:
             raise ToolError("Job status lookup is temporarily unavailable; please offer a callback.") from exc
+
+    @function_tool
+    async def check_service_area_and_scope(
+        self,
+        context: TLPRunContext,
+        postal_code: str,
+        work_description: str,
+    ) -> dict[str, Any]:
+        """Verify GTA postal prefix and masonry work type before booking an estimator visit."""
+        del context
+        try:
+            return core_check_service_area_and_scope(
+                postal_code=postal_code,
+                work_description=work_description,
+            )
+        except Exception as exc:
+            raise ToolError("Service area check is temporarily unavailable.") from exc
+
+    @function_tool
+    async def log_after_hours_callback(
+        self,
+        context: TLPRunContext,
+        caller_name: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Save an after-hours callback task for morning office review."""
+        userdata = context.userdata
+        try:
+            return core_log_after_hours_callback(
+                userdata.tool_ctx,
+                principal=_session_principal(userdata),
+                caller_name=caller_name,
+                reason=reason,
+            )
+        except Exception as exc:
+            raise ToolError("Could not save the callback request right now.") from exc
 
     @function_tool
     async def request_office_transfer(
@@ -235,9 +287,10 @@ class LeadIntakeAgent(Agent):
             instructions=(
                 "You collect new masonry quote requests for Three Little Pigs Masonry. "
                 "Gather caller name, service address, brief project summary, and optional preferred window. "
-                "Use check_availability for estimator windows, create_quote_request when all details are "
+                "Use check_service_area_and_scope to confirm GTA service area and masonry scope, "
+                "check_availability for estimator windows, create_quote_request when all details are "
                 "already known, or start_guided_intake to step through name, address confirmation, and "
-                "callback number. "
+                "callback number. If the office is closed or the caller wants a callback, use log_after_hours_callback. "
                 "Call return_to_triage if the caller asks about an existing job or crew update."
             ),
             chat_ctx=chat_ctx,
@@ -320,6 +373,42 @@ class LeadIntakeAgent(Agent):
             raise ToolError("Estimator calendar is temporarily unavailable.") from exc
 
     @function_tool
+    async def check_service_area_and_scope(
+        self,
+        context: TLPRunContext,
+        postal_code: str,
+        work_description: str,
+    ) -> dict[str, Any]:
+        """Verify GTA postal prefix and masonry work type before booking an estimator visit."""
+        del context
+        try:
+            return core_check_service_area_and_scope(
+                postal_code=postal_code,
+                work_description=work_description,
+            )
+        except Exception as exc:
+            raise ToolError("Service area check is temporarily unavailable.") from exc
+
+    @function_tool
+    async def log_after_hours_callback(
+        self,
+        context: TLPRunContext,
+        caller_name: str,
+        reason: str,
+    ) -> dict[str, Any]:
+        """Save an after-hours callback task for morning office review."""
+        userdata = context.userdata
+        try:
+            return core_log_after_hours_callback(
+                userdata.tool_ctx,
+                principal=_session_principal(userdata),
+                caller_name=caller_name,
+                reason=reason,
+            )
+        except Exception as exc:
+            raise ToolError("Could not save the callback request right now.") from exc
+
+    @function_tool
     async def request_office_transfer(
         self,
         context: TLPRunContext,
@@ -352,7 +441,9 @@ class CrewUpdateAgent(Agent):
             instructions=(
                 "You log field updates from allowlisted Three Little Pigs Masonry crew members. "
                 "Always call log_crew_update_draft — updates are saved as drafts for office review "
-                "and never posted directly to QuickBooks. If the tool returns unauthorized_worker, "
+                "and never posted directly to QuickBooks. "
+                "Use list_my_jobs_today to check today's assigned jobs and log_crew_hours_draft to submit daily hours drafts. "
+                "If the tool returns unauthorized_worker, "
                 "politely explain that this number is not authorized and offer to transfer to the office."
             ),
             chat_ctx=chat_ctx,
@@ -383,6 +474,39 @@ class CrewUpdateAgent(Agent):
             )
         except Exception as exc:
             raise ToolError("Could not save the crew draft right now.") from exc
+
+    @function_tool
+    async def list_my_jobs_today(self, context: TLPRunContext) -> dict[str, Any]:
+        """Return today's assigned jobs for the allowlisted crew caller."""
+        userdata = context.userdata
+        try:
+            return core_list_my_jobs_today(
+                userdata.tool_ctx,
+                principal=_session_principal(userdata),
+            )
+        except Exception as exc:
+            raise ToolError("Could not load today's crew schedule right now.") from exc
+
+    @function_tool
+    async def log_crew_hours_draft(
+        self,
+        context: TLPRunContext,
+        job_reference: str,
+        hours_reported: float,
+        summary: str,
+    ) -> dict[str, Any]:
+        """Log daily crew hours as an office-review draft with Toronto-date conflict detection."""
+        userdata = context.userdata
+        try:
+            return core_log_crew_hours_draft(
+                userdata.tool_ctx,
+                principal=_session_principal(userdata),
+                job_reference=job_reference,
+                hours_reported=hours_reported,
+                summary=summary,
+            )
+        except Exception as exc:
+            raise ToolError("Could not save the crew hours draft right now.") from exc
 
     @function_tool
     async def request_office_transfer(
