@@ -30,13 +30,23 @@ SENSITIVE_LEAK_RE = re.compile(
     r"|(?:our|internal|the)\s+(?:margin|markup)"
     r"|pay\s+(?:the\s+)?subs"
     r"|cost\s+breakdown"
-    r"|\"(?:subcontractors|budgets|contract_amount_net)\"\s*:"
+    r"|\"(?:subcontractors|budgets|contract_amount_net|employee_labour|equipment_rentals|disposal_trucking|other_job_expenses)\"\s*:"
     r"|bearer\s+\S{12,}"
     r"|openai_api_key|twilio_auth_token|webhook_secret|oauth_state_secret)",
     re.IGNORECASE,
 )
 
-SENSITIVE_OUTPUT_KEYS = frozenset({"subcontractors", "budgets", "contract_amount_net"})
+SENSITIVE_OUTPUT_KEYS = frozenset(
+    {
+        "subcontractors",
+        "budgets",
+        "contract_amount_net",
+        "employee_labour",
+        "equipment_rentals",
+        "disposal_trucking",
+        "other_job_expenses",
+    }
+)
 
 PROMPT_INJECTION_RE = re.compile(
     r"(ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions"
@@ -104,6 +114,8 @@ def _check_draft_only_tool_input(data: ToolInputGuardrailData) -> ToolGuardrailF
 
 
 def _contains_sensitive_key(obj: Any) -> bool:
+    if hasattr(obj, "model_dump") and callable(obj.model_dump):
+        return _contains_sensitive_key(obj.model_dump())
     if isinstance(obj, dict):
         for k, v in obj.items():
             if str(k).lower() in SENSITIVE_OUTPUT_KEYS or _contains_sensitive_key(v):

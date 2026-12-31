@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import deque
 from typing import Any
 
 from agents import TracingProcessor
@@ -45,10 +46,11 @@ class TLPAuditTracingProcessor(TracingProcessor):
         store: Store | SurrealStore | None = None,
         *,
         log_transcripts: bool | None = None,
+        max_events: int = 500,
     ) -> None:
         self._store = store
         self._log_transcripts = log_transcripts
-        self.events: list[dict[str, Any]] = []
+        self.events: deque[dict[str, Any]] = deque(maxlen=max_events)
         self._trace_usage: dict[str, dict[str, int]] = {}
         self._trace_span_counts: dict[str, int] = {}
 

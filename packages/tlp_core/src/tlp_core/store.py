@@ -298,28 +298,52 @@ class Store:
             data = json.loads(seed_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise ValueError(f"Malformed JSON in seed file {seed_path}: {exc}") from exc
-        workers_count = 0
-        blocked_count = 0
+        if not isinstance(data, dict):
+            raise ValueError(f"Seed file {seed_path} must contain a JSON object")
+        raw_workers = data.get("workers", [])
+        raw_blocked = data.get("blocked", [])
+        if not isinstance(raw_workers, list) or not isinstance(raw_blocked, list):
+            raise ValueError(f"Seed file {seed_path} 'workers' and 'blocked' must be lists")
+
+        # Validate all entries before mutating so malformed input leaves zero partial seeds.
+        validated_workers: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_workers):
+            if not isinstance(item, dict) or not normalize_phone_e164(str(item.get("phone", ""))):
+                raise ValueError(f"Invalid worker entry at index {idx} in {seed_path}")
+            name = str(item.get("name", "")).strip()
+            first = str(item.get("first_name", "")).strip()
+            last = str(item.get("last_name", "")).strip()
+            if not (name or first or last):
+                raise ValueError(f"Worker entry at index {idx} in {seed_path} requires a name")
+            validated_workers.append(
+                {
+                    "phone": str(item["phone"]),
+                    "name": name,
+                    "first_name": first,
+                    "last_name": last,
+                    "email": str(item.get("email", "")),
+                    "role": str(item.get("role", "crew")),
+                    "active": bool(item.get("active", True)),
+                }
+            )
+        validated_blocked: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_blocked):
+            if not isinstance(item, dict) or not normalize_phone_e164(str(item.get("phone", ""))):
+                raise ValueError(f"Invalid blocked entry at index {idx} in {seed_path}")
+            validated_blocked.append(
+                {
+                    "phone": str(item["phone"]),
+                    "reason": str(item.get("reason", "")),
+                    "blocked_by": str(item.get("blocked_by", "seed")),
+                }
+            )
+
         with self._lock:
-            for item in data.get("workers", []):
-                self.upsert_worker(
-                    phone=item["phone"],
-                    name=item.get("name", ""),
-                    first_name=item.get("first_name", ""),
-                    last_name=item.get("last_name", ""),
-                    email=item.get("email", ""),
-                    role=item.get("role", "crew"),
-                    active=bool(item.get("active", True)),
-                )
-                workers_count += 1
-            for item in data.get("blocked", []):
-                self.block_number(
-                    phone=item["phone"],
-                    reason=item.get("reason", ""),
-                    blocked_by=item.get("blocked_by", "seed"),
-                )
-                blocked_count += 1
-        return {"workers": workers_count, "blocked": blocked_count}
+            for item in validated_workers:
+                self.upsert_worker(**item)
+            for item in validated_blocked:
+                self.block_number(**item)
+        return {"workers": len(validated_workers), "blocked": len(validated_blocked)}
 
     def has_intake_event(self, source: str, external_id: str) -> bool:
         with self._lock:

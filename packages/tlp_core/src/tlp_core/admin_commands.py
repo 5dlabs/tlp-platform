@@ -22,6 +22,9 @@ from tlp_core.store import Store
 from tlp_core.surreal_store import SurrealStore
 
 
+ALLOWED_ROLES = frozenset({"crew", "mason", "office", "admin"})
+
+
 def is_admin_caller(
     store: Store | SurrealStore,
     phone: str,
@@ -29,7 +32,7 @@ def is_admin_caller(
     admin_phones: set[str] | None = None,
 ) -> bool:
     normalized = normalize_phone_e164(phone)
-    if not normalized:
+    if not normalized or store.is_blocked(normalized):
         return False
     if admin_phones and normalized in admin_phones:
         return True
@@ -76,11 +79,23 @@ def handle_admin_slash_command(
                 "workers": [w.model_dump() for w in workers],
             }
         if sub == "add" and len(tokens) >= 5:
-            phone = tokens[2]
+            phone = normalize_phone_e164(tokens[2])
+            if not phone:
+                return {"handled": True, "ok": False, "error": "invalid_phone"}
             first_name = tokens[3]
             last_name = tokens[4]
-            email = tokens[5] if len(tokens) >= 6 else ""
-            role = tokens[6] if len(tokens) >= 7 else "crew"
+            email = ""
+            role = "crew"
+            if len(tokens) >= 6:
+                fifth = tokens[5]
+                if "@" in fifth:
+                    email = fifth
+                    if len(tokens) >= 7:
+                        role = tokens[6].strip().lower()
+                else:
+                    return {"handled": True, "ok": False, "error": "invalid_email"}
+            if role not in ALLOWED_ROLES:
+                return {"handled": True, "ok": False, "error": "invalid_role"}
             worker = store.upsert_worker(
                 phone=phone,
                 first_name=first_name,
@@ -98,6 +113,8 @@ def handle_admin_slash_command(
             return {"handled": True, "ok": True, "worker": worker.model_dump()}
         if sub == "disable" and len(tokens) >= 3:
             target = normalize_phone_e164(tokens[2])
+            if not target:
+                return {"handled": True, "ok": False, "error": "invalid_phone"}
             changed = store.deactivate_worker(target)
             store.append_audit(
                 actor=actor,
@@ -108,6 +125,8 @@ def handle_admin_slash_command(
             return {"handled": True, "ok": changed, "phone_e164": target}
         if sub == "remove" and len(tokens) >= 3:
             target = normalize_phone_e164(tokens[2])
+            if not target:
+                return {"handled": True, "ok": False, "error": "invalid_phone"}
             changed = store.remove_worker(target)
             store.append_audit(
                 actor=actor,
@@ -119,8 +138,19 @@ def handle_admin_slash_command(
         return {"handled": True, "ok": False, "error": "invalid_user_command"}
 
     if cmd == "/block" and len(tokens) >= 2:
+        target = normalize_phone_e164(tokens[1])
+        if not target:
+            return {"handled": True, "ok": False, "error": "invalid_phone"}
+        if target == actor or (admin_phones and target in admin_phones):
+            store.append_audit(
+                actor=actor,
+                action="admin.number.block_denied_admin",
+                target_id=target,
+                details={},
+            )
+            return {"handled": True, "ok": False, "error": "cannot_block_admin"}
         reason = " ".join(tokens[2:]) if len(tokens) >= 3 else ""
-        target = store.block_number(tokens[1], reason=reason, blocked_by=actor)
+        target = store.block_number(target, reason=reason, blocked_by=actor)
         store.append_audit(
             actor=actor,
             action="admin.number.blocked",
@@ -131,6 +161,8 @@ def handle_admin_slash_command(
 
     if cmd == "/unblock" and len(tokens) >= 2:
         target = normalize_phone_e164(tokens[1])
+        if not target:
+            return {"handled": True, "ok": False, "error": "invalid_phone"}
         changed = store.unblock_number(target)
         store.append_audit(
             actor=actor,

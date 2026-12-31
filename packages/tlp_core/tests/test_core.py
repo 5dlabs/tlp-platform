@@ -213,6 +213,14 @@ def test_admin_slash_commands_and_worker_directory_fields() -> None:
 
     assert handle_admin_slash_command(store, "+14165550100", "/block +14165550666 spam", admin_phones=admin_phones)["ok"] is True
     assert store.is_blocked("+14165550666") is True
+    # Blocked admin, invalid phone, misparsed role-as-email, invalid role, and self-block are rejected
+    assert handle_admin_slash_command(store, "+14165550100", "/block +14165550100 self", admin_phones=admin_phones)["error"] == "cannot_block_admin"
+    assert handle_admin_slash_command(store, "+14165550100", "/user add abc Sam Stone", admin_phones=admin_phones)["error"] == "invalid_phone"
+    assert handle_admin_slash_command(store, "+14165550100", "/user add +14165550123 Joe Doe admin", admin_phones=admin_phones)["error"] == "invalid_email"
+    assert handle_admin_slash_command(store, "+14165550100", "/user add +14165550123 Joe Doe joe@tlp.ca supergod", admin_phones=admin_phones)["error"] == "invalid_role"
+    store.block_number("+14165550100", reason="compromised")
+    assert handle_admin_slash_command(store, "+14165550100", "/user list", admin_phones=admin_phones)["error"] == "unauthorized_admin"
+    store.unblock_number("+14165550100")
     assert handle_admin_slash_command(store, "+14165550100", "/unblock +14165550666", admin_phones=admin_phones)["ok"] is True
     assert store.is_blocked("+14165550666") is False
 

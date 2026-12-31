@@ -179,7 +179,15 @@ def build_receipt_ocr_agent(
             }
         if not bound_digest:
             return {"ok": False, "error": "missing_media_sha256"}
-        if ctx.store.has_intake_event("receipt_sha256", bound_digest):
+        _, is_dup = ctx.store.record_intake_event(
+            IntakeEvent(
+                source="receipt_sha256",
+                external_id=bound_digest,
+                caller_phone=worker.phone_e164,
+                payload={"stage": "claimed"},
+            )
+        )
+        if is_dup:
             return {"ok": False, "error": "duplicate_receipt", "image_sha256": bound_digest}
 
         draft_data = ReceiptExpenseDraft(
@@ -197,14 +205,6 @@ def build_receipt_ocr_agent(
             created_by_phone=worker.phone_e164,
             audit_actor=worker.phone_e164,
             audit_action="tool.save_receipt_expense_draft",
-        )
-        ctx.store.record_intake_event(
-            IntakeEvent(
-                source="receipt_sha256",
-                external_id=bound_digest,
-                caller_phone=worker.phone_e164,
-                payload={"draft_id": _draft_attr(record, "draft_id")},
-            )
         )
         return {
             "ok": True,
@@ -235,8 +235,21 @@ def extract_and_save_annotated_photos(
     trusted_worker_phone: str,
     job_reference: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Persist ``image_generation_call.result`` items server-side as ``annotated_photo`` drafts."""
+    """Persist ``image_generation_call.result`` items server-side as ``annotated_photo`` drafts.
+
+    Note: Phase 4 wires object-storage persistence for raw base64 bytes; this helper enforces
+    active worker authorization and records the digest and byte length without bloating the store.
+    """
     bound_phone = normalize_phone_e164(trusted_worker_phone)
+    worker = ctx.store.get_active_worker(bound_phone) if bound_phone else None
+    if worker is None:
+        ctx.store.append_audit(
+            actor=bound_phone or "unknown",
+            action="tool.save_annotated_photo_draft.denied",
+            target_id=job_reference,
+            details={"reason": "phone_not_allowlisted"},
+        )
+        return []
     saved: list[dict[str, Any]] = []
     for item in getattr(run_result, "new_items", []) or []:
         raw = getattr(item, "raw_item", None)

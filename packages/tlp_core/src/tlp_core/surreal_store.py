@@ -5,7 +5,8 @@ or `mem://` for ephemeral tests. The same schema and queries work unchanged agai
 SurrealDB server URL (`ws://` / `wss://`) if scaled beyond one replica later.
 
 Invariants:
-- Zero second financial ledger: no invoice, bill, payment, approve, or post-to-QBO methods.
+- Zero second financial ledger: no direct QuickBooks posting or invoice/bill writes; ``transition_draft``
+  is a role-gated state-machine guard used by office review / worker orchestration, never by an LLM tool.
 - All 8+ operational tables, full draft state machine with anti-TOCTOU `expected_content_hash`,
   conflict revision tracking on `dedup_key` collisions, single-flight OAuth refresh lock,
   Core/CorePlus quota circuit breakers (75%/85%/95%), agent memory, and vector RAG.
@@ -241,9 +242,9 @@ class SurrealStore:
 
     def list_workers(self, *, include_inactive: bool = False) -> list[WorkerRecord]:
         query = (
-            "SELECT * FROM workers ORDER BY name ASC;"
+            "SELECT * FROM workers ORDER BY name ASC, phone_e164 ASC;"
             if include_inactive
-            else "SELECT * FROM workers WHERE active = true ORDER BY name ASC;"
+            else "SELECT * FROM workers WHERE active = true ORDER BY name ASC, phone_e164 ASC;"
         )
         with self._lock:
             res = self._db.query(query).execute()
@@ -330,28 +331,51 @@ class SurrealStore:
             data = json.loads(seed_path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise ValueError(f"Malformed JSON in seed file {seed_path}: {exc}") from exc
-        workers_count = 0
-        blocked_count = 0
+        if not isinstance(data, dict):
+            raise ValueError(f"Seed file {seed_path} must contain a JSON object")
+        raw_workers = data.get("workers", [])
+        raw_blocked = data.get("blocked", [])
+        if not isinstance(raw_workers, list) or not isinstance(raw_blocked, list):
+            raise ValueError(f"Seed file {seed_path} 'workers' and 'blocked' must be lists")
+
+        validated_workers: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_workers):
+            if not isinstance(item, dict) or not normalize_phone_e164(str(item.get("phone", ""))):
+                raise ValueError(f"Invalid worker entry at index {idx} in {seed_path}")
+            name = str(item.get("name", "")).strip()
+            first = str(item.get("first_name", "")).strip()
+            last = str(item.get("last_name", "")).strip()
+            if not (name or first or last):
+                raise ValueError(f"Worker entry at index {idx} in {seed_path} requires a name")
+            validated_workers.append(
+                {
+                    "phone": str(item["phone"]),
+                    "name": name,
+                    "first_name": first,
+                    "last_name": last,
+                    "email": str(item.get("email", "")),
+                    "role": str(item.get("role", "crew")),
+                    "active": bool(item.get("active", True)),
+                }
+            )
+        validated_blocked: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw_blocked):
+            if not isinstance(item, dict) or not normalize_phone_e164(str(item.get("phone", ""))):
+                raise ValueError(f"Invalid blocked entry at index {idx} in {seed_path}")
+            validated_blocked.append(
+                {
+                    "phone": str(item["phone"]),
+                    "reason": str(item.get("reason", "")),
+                    "blocked_by": str(item.get("blocked_by", "seed")),
+                }
+            )
+
         with self._lock:
-            for item in data.get("workers", []):
-                self.upsert_worker(
-                    phone=item["phone"],
-                    name=item.get("name", ""),
-                    first_name=item.get("first_name", ""),
-                    last_name=item.get("last_name", ""),
-                    email=item.get("email", ""),
-                    role=item.get("role", "crew"),
-                    active=bool(item.get("active", True)),
-                )
-                workers_count += 1
-            for item in data.get("blocked", []):
-                self.block_number(
-                    phone=item["phone"],
-                    reason=item.get("reason", ""),
-                    blocked_by=item.get("blocked_by", "seed"),
-                )
-                blocked_count += 1
-        return {"workers": workers_count, "blocked": blocked_count}
+            for item in validated_workers:
+                self.upsert_worker(**item)
+            for item in validated_blocked:
+                self.block_number(**item)
+        return {"workers": len(validated_workers), "blocked": len(validated_blocked)}
 
     # --- intake_events ---
 
@@ -424,7 +448,32 @@ class SurrealStore:
                 if existing_rows:
                     existing = _strip_id(existing_rows[0])
 
-            if existing is not None:
+            if existing is not None and existing.get("state") in {"posting", "posted"}:
+                # Never overwrite terminal/in-flight drafts; log incoming payload as a separate conflict record.
+                draft_id = f"drf_{uuid.uuid4().hex[:12]}"
+                state: DraftState = "conflict_flagged"
+                doc: dict[str, Any] = {
+                    "draft_id": draft_id,
+                    "draft_type": draft_type,
+                    "state": state,
+                    "dedup_key": dedup_key,
+                    "content_hash": content_hash,
+                    "payload": payload,
+                    "revisions": [
+                        {
+                            "prior_draft_id": existing["draft_id"],
+                            "prior_state": existing["state"],
+                            "payload": existing["payload"],
+                            "content_hash": existing["content_hash"],
+                            "recorded_at": existing.get("updated_at") or existing["created_at"],
+                        }
+                    ],
+                    "created_by_phone": normalized_phone,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                write_stmt = 'CREATE type::record("drafts", $k) CONTENT $doc;'
+            elif existing is not None:
                 draft_id = str(existing["draft_id"])
                 revisions = list(existing.get("revisions") or [])
                 revisions.append(
@@ -434,8 +483,8 @@ class SurrealStore:
                         "recorded_at": existing.get("updated_at") or existing["created_at"],
                     }
                 )
-                state: DraftState = "conflict_flagged"
-                doc: dict[str, Any] = {
+                state = "conflict_flagged"
+                doc = {
                     **existing,
                     "state": state,
                     "content_hash": content_hash,
@@ -516,12 +565,13 @@ class SurrealStore:
         expected_content_hash: str,
         new_state: DraftState,
         actor: str,
-        actor_role: str = "office",
+        actor_role: str = "unprivileged",
         reason: str = "",
     ) -> dict[str, Any]:
-        """Advance a draft's state while enforcing role authorization, anti-TOCTOU hash match, and legal transitions."""
+        """Advance a draft's state atomically while enforcing role auth, anti-TOCTOU hash match, and legal transitions."""
+        normalized_role = actor_role.strip().lower()
         required_roles = PRIVILEGED_TRANSITION_ROLES.get(new_state)
-        if required_roles is not None and actor_role not in required_roles:
+        if required_roles is not None and normalized_role not in required_roles:
             raise PermissionError(
                 f"Role {actor_role!r} is not authorized to transition draft to {new_state!r}"
             )
@@ -541,22 +591,26 @@ class SurrealStore:
             if new_state not in ALLOWED_DRAFT_TRANSITIONS.get(cur_state, frozenset()):
                 raise ValueError(f"Illegal draft state transition: {cur_state} -> {new_state}")
             updated_at = utc_now_iso()
-            self._db.query(
-                'UPDATE type::record("drafts", $k) SET state = $st, updated_at = $ts;',
-                {"k": draft_id, "st": new_state, "ts": updated_at},
-            ).execute()
-            self.append_audit(
-                actor=actor,
-                action="draft.transition",
-                target_id=draft_id,
-                details={
+            audit_id = f"aud_{uuid.uuid4().hex[:12]}"
+            audit_doc = {
+                "audit_id": audit_id,
+                "actor": actor,
+                "action": "draft.transition",
+                "target_id": draft_id,
+                "details": {
                     "from": cur_state,
                     "to": new_state,
-                    "actor_role": actor_role,
+                    "actor_role": normalized_role,
                     "content_hash": expected_content_hash,
                     "reason": reason,
                 },
-            )
+                "created_at": updated_at,
+            }
+            self._db.query(
+                'BEGIN TRANSACTION; UPDATE type::record("drafts", $k) SET state = $st, updated_at = $ts; '
+                'CREATE type::record("audit_log", $ak) CONTENT $adoc; COMMIT TRANSACTION;',
+                {"k": draft_id, "st": new_state, "ts": updated_at, "ak": audit_id, "adoc": audit_doc},
+            ).execute()
             current["state"] = new_state
             current["updated_at"] = updated_at
             return current
@@ -754,11 +808,22 @@ class SurrealStore:
                 {"k": session_id, "items": list(items), "ts": utc_now_iso()},
             ).execute()
 
-    def add_memory_items(self, session_id: str, items: list[Any]) -> None:
+    def append_and_trim_memory_items(
+        self,
+        session_id: str,
+        items: list[Any],
+        *,
+        max_items: int | None = None,
+    ) -> list[Any]:
         with self._lock:
-            existing = self.get_memory_items(session_id)
-            merged = existing + list(items)
+            merged = self.get_memory_items(session_id) + list(items)
+            if max_items is not None and max_items > 0 and len(merged) > max_items:
+                merged = merged[-max_items:]
             self.set_memory_items(session_id, merged)
+            return merged
+
+    def add_memory_items(self, session_id: str, items: list[Any]) -> None:
+        self.append_and_trim_memory_items(session_id, items)
 
     def pop_memory_item(self, session_id: str) -> Any | None:
         with self._lock:

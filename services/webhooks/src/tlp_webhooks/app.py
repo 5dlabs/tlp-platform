@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import parse_qsl
 
@@ -93,6 +94,7 @@ def create_app(
     sms_parser: SmsParserFn | None = None,
 ) -> FastAPI:
     cfg = settings or WebhookSettings.from_env()
+    owns_store = store is None
     if store is not None:
         active_store: Store | SurrealStore = store
     elif cfg.surreal_url:
@@ -101,6 +103,14 @@ def create_app(
         active_store = Store(cfg.db_path)
     if cfg.seed_file:
         active_store.seed_from_file(cfg.seed_file)
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if owns_store:
+                active_store.close()
 
     admin_phones = {
         normalize_phone_e164(p)
@@ -136,7 +146,7 @@ def create_app(
         )
     )
 
-    fastapi_app = FastAPI(title="tlp-webhooks", version="0.1.0")
+    fastapi_app = FastAPI(title="tlp-webhooks", version="0.1.0", lifespan=_lifespan)
     fastapi_app.state.store = active_store
     fastapi_app.state.tool_ctx = tool_ctx
     fastapi_app.state.call_registry = registry
@@ -204,38 +214,40 @@ def create_app(
             )
             return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
 
-        if active_store.has_intake_event("twilio_sms", message_sid):
+        # Claim MessageSid atomically first so concurrent duplicate deliveries cannot double-create drafts.
+        _, is_dup = active_store.record_intake_event(
+            IntakeEvent(
+                source="twilio_sms",
+                external_id=message_sid,
+                caller_phone=from_phone,
+                payload={"Body": body_text, "From": from_phone, "MessageSid": message_sid},
+            )
+        )
+        if is_dup:
             return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
 
         # Deterministic role-scoped admin slash commands never pass through an LLM.
         if body_text.startswith("/"):
-            cmd_result = handle_admin_slash_command(
-                active_store,
-                from_phone,
-                body_text,
-                admin_phones=admin_phones,
-            )
-            if cmd_result.get("handled"):
-                active_store.record_intake_event(
-                    IntakeEvent(
-                        source="twilio_sms",
-                        external_id=message_sid,
-                        caller_phone=from_phone,
-                        payload={"Body": body_text, "From": from_phone, "MessageSid": message_sid, "admin_cmd": True},
-                    )
+            try:
+                cmd_result = handle_admin_slash_command(
+                    active_store,
+                    from_phone,
+                    body_text,
+                    admin_phones=admin_phones,
                 )
+            except ValueError as exc:
+                active_store.append_audit(
+                    actor=from_phone or "unknown",
+                    action="webhook.twilio_sms.admin_cmd_invalid",
+                    target_id=message_sid,
+                    details={"error": str(exc)},
+                )
+                return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
+            if cmd_result.get("handled"):
                 return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
 
         worker = active_store.get_active_worker(from_phone)
         if worker is None:
-            active_store.record_intake_event(
-                IntakeEvent(
-                    source="twilio_sms",
-                    external_id=message_sid,
-                    caller_phone=from_phone,
-                    payload={"Body": body_text, "From": from_phone, "MessageSid": message_sid},
-                )
-            )
             active_store.append_audit(
                 actor=from_phone or "unknown",
                 action="webhook.twilio_sms.ignored_unknown_number",
@@ -277,16 +289,6 @@ def create_app(
                     target_id=message_sid,
                     details={"error": type(exc).__name__},
                 )
-                return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
-
-        active_store.record_intake_event(
-            IntakeEvent(
-                source="twilio_sms",
-                external_id=message_sid,
-                caller_phone=from_phone,
-                payload={"Body": body_text, "From": from_phone, "MessageSid": message_sid},
-            )
-        )
         return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
 
     @fastapi_app.post("/webhooks/openai/sip")

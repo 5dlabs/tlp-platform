@@ -32,9 +32,14 @@ def build_lead_intake_task_group(
     *,
     chat_ctx: NotGivenOr[llm.ChatContext] = NOT_GIVEN,
     include_email: bool = False,
+    summarize_chat_ctx: bool = True,
 ) -> TaskGroup:
-    """Build a ``TaskGroup`` for structured masonry quote intake."""
-    group = TaskGroup(summarize_chat_ctx=True, chat_ctx=chat_ctx)
+    """Build a ``TaskGroup`` for structured masonry quote intake.
+
+    Pass ``summarize_chat_ctx=False`` on speech-to-speech realtime sessions
+    because LiveKit 1.9.7 asserts ``isinstance(session.llm, llm.LLM)`` when summarizing.
+    """
+    group = TaskGroup(summarize_chat_ctx=summarize_chat_ctx, chat_ctx=chat_ctx)
     group.add(
         lambda: GetNameTask(first_name=True, last_name=True),
         id="name",

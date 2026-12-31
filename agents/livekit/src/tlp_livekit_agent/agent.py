@@ -34,6 +34,7 @@ from livekit.protocol import sip as proto_sip
 
 from tlp_core.security import normalize_phone_e164
 from tlp_core.store import Store
+from tlp_core.surreal_store import SurrealStore
 from tlp_core.tools import (
     TOOL_NAMES,
     TLPToolContext,
@@ -119,6 +120,14 @@ async def _run_office_transfer(
     if warm_task is not None:
         try:
             warm_result = await warm_task
+            # Silence AI audio IO so it does not talk over the bridged human handoff.
+            session = getattr(context, "session", None)
+            if session is not None:
+                try:
+                    session.output.set_audio_enabled(False)
+                    session.input.set_audio_enabled(False)
+                except Exception as io_exc:
+                    logger.debug("Could not disable session IO after warm transfer: %s", io_exc)
             result["transfer_mode"] = "warm"
             result["sip_transferred"] = True
             result["human_agent_identity"] = getattr(warm_result, "human_agent_identity", "")
@@ -273,9 +282,12 @@ class LeadIntakeAgent(Agent):
         """Run the structured LiveKit TaskGroup workflow to collect name, address, phone, and optional email."""
         userdata = context.userdata
         try:
+            session_obj = getattr(context, "session", None)
+            can_summarize = isinstance(getattr(session_obj, "llm", None), llm.LLM)
             task_group = build_lead_intake_task_group(
                 chat_ctx=self.chat_ctx,
                 include_email=include_email,
+                summarize_chat_ctx=can_summarize,
             )
             group_result = await task_group
             return persist_intake_results(
@@ -327,8 +339,9 @@ class LeadIntakeAgent(Agent):
     @function_tool
     async def return_to_triage(self, context: TLPRunContext) -> Agent:
         """Return conversation control to TriageAgent."""
-        del context
-        return TriageAgent(chat_ctx=self.chat_ctx)
+        userdata = context.userdata
+        allow_crew = userdata.tool_ctx.store.get_active_worker(userdata.caller_phone) is not None
+        return TriageAgent(chat_ctx=self.chat_ctx, allow_crew_handoff=allow_crew)
 
 
 class CrewUpdateAgent(Agent):
@@ -391,8 +404,9 @@ class CrewUpdateAgent(Agent):
     @function_tool
     async def return_to_triage(self, context: TLPRunContext) -> Agent:
         """Return conversation control to TriageAgent."""
-        del context
-        return TriageAgent(chat_ctx=self.chat_ctx)
+        userdata = context.userdata
+        allow_crew = userdata.tool_ctx.store.get_active_worker(userdata.caller_phone) is not None
+        return TriageAgent(chat_ctx=self.chat_ctx, allow_crew_handoff=allow_crew)
 
 
 def registered_domain_tool_names() -> set[str]:
@@ -415,9 +429,14 @@ def create_server(tool_ctx: TLPToolContext | None = None) -> AgentServer:
     @server.rtc_session(agent_name="tlp-livekit-agent")
     async def entrypoint(ctx: JobContext) -> None:
         await ctx.connect()
-        local_store: Store | None = None
+        local_store: Store | SurrealStore | None = None
         if tool_ctx is None:
-            local_store = Store(os.getenv("TLP_DB_PATH", "./tlp_dev.sqlite3"))
+            surreal_url = os.getenv("TLP_SURREAL_URL", "").strip()
+            local_store = (
+                SurrealStore(surreal_url)
+                if surreal_url
+                else Store(os.getenv("TLP_DB_PATH", "./tlp_dev.sqlite3"))
+            )
             seed_file = os.getenv("TLP_SEED_FILE", "")
             if seed_file:
                 local_store.seed_from_file(seed_file)
@@ -498,8 +517,11 @@ def create_server(tool_ctx: TLPToolContext | None = None) -> AgentServer:
             room=ctx.room,
             record=build_recording_options(),
             room_options=room_io.RoomOptions(
+                video_input=not sip_caller,
                 audio_input=room_io.AudioInputOptions(
-                    noise_cancellation=noise_cancellation.BVCTelephony(),
+                    noise_cancellation=(
+                        noise_cancellation.BVCTelephony() if sip_caller else noise_cancellation.BVC()
+                    ),
                 ),
             ),
         )
@@ -507,6 +529,11 @@ def create_server(tool_ctx: TLPToolContext | None = None) -> AgentServer:
         bg_audio = build_background_audio()
         if bg_audio is not None:
             await bg_audio.start(room=ctx.room, agent_session=session)
+
+            async def _close_bg_audio(_reason: str = "") -> None:
+                await bg_audio.aclose()
+
+            ctx.add_shutdown_callback(_close_bg_audio)
 
     return server
 

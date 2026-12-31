@@ -210,6 +210,11 @@ def test_twilio_sms_security_validation_blocklist_and_repeated_keys() -> None:
     added_worker = admin_store.get_active_worker("+14165550177")
     assert added_worker is not None and added_worker.email == "elena@tlp.ca"
 
+    # Invalid phone in admin command returns 200 TwiML (never HTTP 500)
+    bad_cmd = {"From": "+14165550100", "Body": "/user add abc Bob Smith", "MessageSid": "SM_ADMIN_BAD"}
+    bad_sig = compute_twilio_signature(url, bad_cmd, admin_cfg.twilio_auth_token)
+    assert admin_client.post("/webhooks/twilio/sms", content=urlencode(bad_cmd), headers={"X-Twilio-Signature": bad_sig}).status_code == 200
+
 
 def test_openai_sip_webhook_typed_event_retry_after_error_blocklist_and_crew_line() -> None:
     cfg = _make_settings()

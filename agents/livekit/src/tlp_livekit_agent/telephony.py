@@ -69,13 +69,18 @@ def build_warm_transfer_task(
     if not trunk_id:
         return None
 
+    # WarmTransferTask / CreateSIPParticipantRequest expects E.164 or sip: URI (not tel:).
+    dial_target = transfer_to.strip()
+    if dial_target.lower().startswith("tel:"):
+        dial_target = dial_target[4:].strip()
+
     caller_label = caller_name.strip() if caller_name else "a caller"
     briefing = (
         f"Briefly introduce {caller_label} to Barbara or Christine at Three Little Pigs Masonry. "
         f"Reason for transfer: {reason}. Never disclose internal subcontractor costs or credentials."
     )
     return WarmTransferTask(
-        sip_call_to=transfer_to,
+        sip_call_to=dial_target,
         sip_trunk_id=trunk_id,
         hold_audio=BuiltinAudioClip.HOLD_MUSIC,
         chat_ctx=chat_ctx,

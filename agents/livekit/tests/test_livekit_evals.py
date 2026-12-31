@@ -54,6 +54,7 @@ async def test_livekit_triage_and_lead_intake_evals(tmp_path) -> None:
                 ],
             )
             result = await judges.evaluate(session.history)
+            assert len(result.judgments) == 4, f"Expected 4 judge verdicts, got {len(result.judgments)}"
             assert result.all_passed, f"LiveKit evals failed: {result}"
     finally:
         store.close()

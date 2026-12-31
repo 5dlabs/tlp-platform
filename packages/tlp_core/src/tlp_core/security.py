@@ -24,7 +24,7 @@ def normalize_phone_e164(raw: str) -> str:
         return ""
     stripped = raw.strip()
     digits = re.sub(r"\D", "", stripped)
-    if not digits:
+    if not digits or len(digits) < 7 or len(digits) > 15:
         return ""
     if stripped.startswith("+"):
         return f"+{digits}"

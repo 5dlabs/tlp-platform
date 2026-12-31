@@ -133,6 +133,21 @@ async def test_four_layer_guardrails() -> None:
     )
     assert key_res.behavior["type"] == "reject_content"
 
+    from tlp_core.models import JobCardBudget, JobRecordModel
+
+    model_res = scrub_sensitive_tool_output_guardrail.guardrail_function(
+        ToolOutputGuardrailData(
+            context=ok_tc,  # type: ignore[arg-type]
+            agent=None,  # type: ignore[arg-type]
+            output=JobRecordModel(
+                job_number="TLP-1042",
+                contract_amount_net=5000.0,
+                budgets=JobCardBudget(employee_labour=800.0, equipment_rentals=300.0),
+            ),
+        )
+    )
+    assert model_res.behavior["type"] == "reject_content"
+
 
 async def test_surreal_session_round_trip_and_max_items() -> None:
     store = SurrealStore("mem://")

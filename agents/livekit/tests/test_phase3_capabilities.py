@@ -81,8 +81,9 @@ def test_model_profiles_pipeline_openai_and_gemini() -> None:
 
 @pytest.mark.asyncio
 async def test_task_group_intake_ids_and_persistence(tmp_path: Path) -> None:
-    group_basic = build_lead_intake_task_group(include_email=False)
+    group_basic = build_lead_intake_task_group(include_email=False, summarize_chat_ctx=False)
     assert tuple(group_basic._registered_factories.keys()) == INTAKE_TASK_IDS
+    assert group_basic._summarize_chat_ctx is False
 
     group_email = build_lead_intake_task_group(include_email=True)
     assert tuple(group_email._registered_factories.keys()) == INTAKE_TASK_IDS_WITH_EMAIL
@@ -153,7 +154,7 @@ async def test_office_transfer_warm_fallback_and_cold(
         assert cold_res["transfer_mode"] == "cold"
         assert cold_res["sip_transferred"] is True
 
-        # 2. Outbound trunk configured -> builds real WarmTransferTask.
+        # 2. Outbound trunk configured -> builds real WarmTransferTask with stripped tel: prefix.
         warm_task_obj = build_warm_transfer_task(
             transfer_to="tel:+14165550100",
             reason="Urgent leak",
@@ -161,6 +162,7 @@ async def test_office_transfer_warm_fallback_and_cold(
             env={"TLP_LIVEKIT_OUTBOUND_TRUNK_ID": "ST_outbound_123"},
         )
         assert isinstance(warm_task_obj, WarmTransferTask)
+        assert warm_task_obj._sip_call_to == "+14165550100"
 
         # 3. Warm transfer succeeds -> transfer_mode="warm".
         class _SuccessWarmTask:

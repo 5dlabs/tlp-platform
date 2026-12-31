@@ -61,16 +61,8 @@ spec:
               value: "surrealkv:///data/tlp.kv"
             - name: TLP_SEED_FILE
               value: "/data/seed.json"
-            - name: TLP_LIVEKIT_MODEL_PROFILE
-              value: "pipeline"
-            - name: TLP_LIVEKIT_RECORD
-              value: "0"
-            - name: TLP_LIVEKIT_BACKGROUND_AUDIO
-              value: "0"
-            - name: TLP_LIVEKIT_IVR_DETECTION
-              value: "0"
-            - name: TLP_LIVEKIT_AVATAR_ENABLED
-              value: "0"
+            - name: TLP_ADMIN_PHONES
+              value: ""
           volumeMounts:
             - name: data
               mountPath: /data

@@ -83,7 +83,14 @@ def test_surreal_store_draft_lifecycle_toctou_and_conflict_revisions() -> None:
         with pytest.raises(ValueError, match="Invalid initial_state"):
             store.create_draft("bill", {"x": 1}, "+14165550199", initial_state="posted")
 
-        # Unauthorized role rejected on privileged transition
+        # Unauthorized role rejected on privileged transition (including omitted actor_role default!)
+        with pytest.raises(PermissionError, match="not authorized"):
+            store.transition_draft(
+                d2["draft_id"],
+                expected_content_hash=d2["content_hash"],
+                new_state="approved",
+                actor="unknown_caller",
+            )
         with pytest.raises(PermissionError, match="not authorized"):
             store.transition_draft(
                 d2["draft_id"],
@@ -155,6 +162,17 @@ def test_surreal_store_draft_lifecycle_toctou_and_conflict_revisions() -> None:
             actor_role="system_worker",
         )
         assert final["state"] == "posted"
+
+        # Dedup collision against terminal 'posted' draft must NOT mutate it; creates a separate conflict draft
+        d4 = store.create_draft(
+            "crew_update",
+            {"job": "TLP-1042", "hours": 8.0},
+            "+14165550199",
+            dedup_key="w1:2026-12-30:TLP-1042",
+        )
+        assert d4["draft_id"] != d3["draft_id"]
+        assert d4["state"] == "conflict_flagged"
+        assert store.get_draft(d3["draft_id"])["state"] == "posted"  # type: ignore[index]
 
         # Closed period hold path on a fresh draft
         d_hold = store.create_draft("crew_update", {"job": "TLP-1043", "hours": 2.0}, "+14165550199")
