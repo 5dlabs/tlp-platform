@@ -120,11 +120,18 @@ class Store:
             existing_cols = {
                 str(row["name"]) for row in self._conn.execute("PRAGMA table_info(workers)").fetchall()
             }
-            for col in ("first_name", "last_name", "email"):
-                if col not in existing_cols:
-                    self._conn.execute(
-                        f"ALTER TABLE workers ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
-                    )
+            if "first_name" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE workers ADD COLUMN first_name TEXT NOT NULL DEFAULT ''"
+                )
+            if "last_name" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE workers ADD COLUMN last_name TEXT NOT NULL DEFAULT ''"
+                )
+            if "email" not in existing_cols:
+                self._conn.execute(
+                    "ALTER TABLE workers ADD COLUMN email TEXT NOT NULL DEFAULT ''"
+                )
 
     def close(self) -> None:
         with self._lock:
@@ -193,12 +200,15 @@ class Store:
                 return cursor.rowcount > 0
 
     def list_workers(self, *, include_inactive: bool = False) -> list[WorkerRecord]:
-        sql = "SELECT phone_e164, name, first_name, last_name, email, role, active FROM workers"
-        if not include_inactive:
-            sql += " WHERE active = 1"
-        sql += " ORDER BY name ASC, phone_e164 ASC"
         with self._lock:
-            rows = self._conn.execute(sql).fetchall()
+            if include_inactive:
+                rows = self._conn.execute(
+                    "SELECT phone_e164, name, first_name, last_name, email, role, active FROM workers ORDER BY name ASC, phone_e164 ASC"
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT phone_e164, name, first_name, last_name, email, role, active FROM workers WHERE active = 1 ORDER BY name ASC, phone_e164 ASC"
+                ).fetchall()
         return [
             WorkerRecord(
                 phone_e164=row["phone_e164"],
