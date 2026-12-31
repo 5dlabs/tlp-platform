@@ -35,6 +35,10 @@ stages:
     timeout: "10m"
     run: |
       set -eu
+      export UV_CACHE_DIR=/workspace/.uv-cache
+      export TMPDIR=/workspace/.tmp
+      mkdir -p "$UV_CACHE_DIR" "$TMPDIR"
+      trap 'rm -rf /workspace/.uv-cache /workspace/.tmp /workspace/.venv' EXIT
       uv sync --locked
       uv run --frozen pytest -q -p no:cacheprovider
 
