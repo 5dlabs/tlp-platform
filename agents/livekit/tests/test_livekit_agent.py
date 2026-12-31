@@ -178,3 +178,21 @@ async def test_livekit_turn_level_handoff_to_lead_intake() -> None:
         await session.start(TriageAgent())
         result = await session.run(user_input="Hi, I'd like a quote to repoint my brick chimney.")
         result.expect.next_event().is_function_call(name="handoff_to_lead_intake")
+
+
+async def test_return_to_triage_rechecks_worker():
+    ctx = _FakeRunContext(_make_userdata(caller_phone="+14165550123"))
+    agent = await LeadIntakeAgent().return_to_triage(ctx)
+    assert "handoff_to_crew_update" not in {t.info.name for t in agent.tools}
+
+
+def test_room_video_and_store(monkeypatch):
+    from tlp_livekit_agent.agent import _open_store, _room_options
+    from tlp_core.surreal_store import SurrealStore
+
+    assert _room_options(True).get_video_input_options() is None
+    assert _room_options(False).get_video_input_options() is not None
+    monkeypatch.setenv("TLP_SURREAL_URL", "mem://")
+    store = _open_store()
+    assert isinstance(store, SurrealStore)
+    store.close()

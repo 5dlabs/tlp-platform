@@ -308,3 +308,17 @@ def test_audit_tracing_processor_redacts_transcripts_by_default() -> None:
     proc_verbose = TLPAuditTracingProcessor(store=store, log_transcripts=True)
     proc_verbose.on_span_end(fake_span)  # type: ignore[arg-type]
     assert isinstance(proc_verbose.events[0]["input"], str)
+
+
+def test_office_billing_tools_are_role_scoped():
+    from tlp_core.surreal_store import SurrealStore
+    db = SurrealStore()
+    phone = "+14165550123"
+    def names():
+        agent = build_office_assistant_agent(TLPToolContext(store=db),trusted_actor_phone=phone)
+        return {t.name for t in agent.tools}
+    assert "daily_billing" not in names()
+    db.upsert_worker(phone,"Staff",role="billing")
+    assert {"daily_billing","propose_invoice","propose_contact"} <= names()
+    assert not {"propose_shift","propose_estimate"} & names()
+    db.close()

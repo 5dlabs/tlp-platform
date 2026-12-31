@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import date, datetime
 import hashlib
 import re
 from typing import Any, Literal
@@ -18,6 +19,8 @@ from agents import (
 from agents.decorators import tool
 from agents.mcp import MCPServer
 
+from tlp_core.office import Line, Office, Receivable
+from tlp_core.surreal_store import SurrealStore
 from tlp_core.models import (
     AnnotatedPhotoDraft,
     CustomerEmailDraft,
@@ -289,6 +292,7 @@ def build_office_assistant_agent(
     ctx: TLPToolContext,
     *,
     trusted_actor_phone: str = "office",
+    balances: list[Receivable] | None = None,
     vector_store_ids: list[str] | None = None,
     enable_web_search: bool = True,
     enable_code_interpreter: bool = True,
@@ -331,6 +335,58 @@ def build_office_assistant_agent(
         }
 
     tools: list[Any] = [propose_customer_email_draft]
+    if isinstance(ctx.store, SurrealStore):
+        office = Office(ctx.store, bound_actor, balances)
+        worker = ctx.store.get_active_worker(bound_actor)
+        role = worker.role.lower() if worker and not ctx.store.is_blocked(bound_actor) else ""
+        common = role in {"admin", "office"}
+
+        def propose_estimate(job_number: str, photo_ids: list[str], lines: list[Line]) -> dict:
+            """Build a draft estimate from job photo IDs and staff-supplied CAD cent prices."""
+            return office.estimate(job_number, photo_ids, lines)
+
+        def propose_invoice(estimate_id: str, issued: str, due: str) -> dict:
+            """Draft an invoice from an approved estimate with ISO dates."""
+            return office.invoice(estimate_id, date.fromisoformat(issued), date.fromisoformat(due))
+
+        def daily_billing(as_of: str) -> dict:
+            """List invoice work and supplied receivables for an ISO date. Null means unavailable."""
+            return office.daily_billing(date.fromisoformat(as_of))
+
+        def crew_schedule(day: str) -> list[dict]:
+            """Show pending and approved crew assignments on a UTC ISO date."""
+            return office.schedule(date.fromisoformat(day))
+
+        def propose_shift(job_number: str, worker_phone: str, start: str, end: str) -> dict:
+            """Reserve a crew shift for review using ISO timestamps with timezone offsets."""
+            return office.shift(
+                job_number, worker_phone, datetime.fromisoformat(start), datetime.fromisoformat(end)
+            )
+
+        def propose_contact(
+            job_number: str, channel: Literal["callback", "rcs_message"], reason: str, consent_ref: str
+        ) -> dict:
+            """Draft a callback purpose or RCS body using recorded consent. Never contact anyone."""
+            return office.contact(job_number, channel, reason, consent_ref)
+
+        proposals = []
+        if common or role == "estimator":
+            proposals.append(propose_estimate)
+        if common or role == "billing":
+            proposals.extend([propose_invoice, daily_billing])
+        if common or role == "dispatcher":
+            proposals.extend([propose_shift, crew_schedule])
+        if common or role in {"billing", "dispatcher"}:
+            proposals.append(propose_contact)
+        for fn in proposals:
+            tools.append(
+                tool(
+                    needs_approval=fn not in (daily_billing, crew_schedule),
+                    tool_input_guardrails=[draft_only_tool_input_guardrail],
+                    tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+                )(fn)
+            )
+
     if vector_store_ids:
         tools.append(FileSearchTool(vector_store_ids=vector_store_ids))
     if enable_web_search:

@@ -138,6 +138,7 @@ def classify_amd_outcome(category: AMDCategory) -> AMDDecision:
 
 __all__ = [
     "AMDDecision",
+    "dial_callback",
     "build_amd_detector",
     "build_background_audio",
     "build_recording_options",
@@ -145,3 +146,90 @@ __all__ = [
     "classify_amd_outcome",
     "is_ivr_detection_enabled",
 ]
+
+
+async def dial_callback(
+    store,
+    draft_id: str,
+    expected_hash: str,
+    *,
+    api,
+    session,
+    room: str,
+    consent_check,
+    env: Mapping[str, str] | None = None,
+) -> AMDDecision:
+    """Worker-only. Requires a started, dedicated session and an approved contact draft."""
+    import asyncio
+    from livekit.protocol.sip import CreateSIPParticipantRequest
+    from livekit.protocol.room import RoomParticipantIdentity
+
+    config = os.environ if env is None else env
+    trunk = config.get("TLP_LIVEKIT_OUTBOUND_TRUNK_ID", "").strip()
+    if not trunk or not room or not _env_flag("TLP_ENABLE_CALLBACKS", config):
+        raise PermissionError("Callbacks disabled")
+    row = store.get_draft(draft_id)
+    if not row or row["draft_type"] != "callback" or row["state"] != "approved":
+        raise PermissionError("Approved callback required")
+    data = row["payload"]
+    phone = data["phone"]
+    job = store.get_job(data["job_number"])
+    if (
+        not job
+        or job.customer_phone_e164 != phone
+        or store.is_blocked(phone)
+        or consent_check(phone, data["consent_ref"]) is not True
+    ):
+        raise PermissionError("Destination or consent invalid")
+    request = CreateSIPParticipantRequest(
+        sip_trunk_id=trunk,
+        sip_call_to=phone,
+        room_name=room,
+        participant_identity=draft_id,
+        wait_until_answered=True,
+    )
+
+    def transition(state, reason):
+        store.transition_draft(
+            draft_id,
+            expected_content_hash=expected_hash,
+            new_state=state,
+            actor="dialer",
+            actor_role="system_worker",
+            reason=reason,
+        )
+
+    transition("posting", "claimed")
+    attempted = False
+    outcome = None
+    try:
+        async with (
+            asyncio.timeout(90),
+            AMD(
+                session,
+                participant_identity=draft_id,
+                wait_until_answered=True,
+                gate_replies=True,
+                screening_instructions=None,
+                voicemail_instructions=None,
+                ivr_instructions=None,
+                human_instructions=None,
+            ) as detector,
+        ):
+            attempted = True
+            await api.sip.create_sip_participant(request, timeout=45)
+            outcome = classify_amd_outcome((await detector.execute()).category)
+        if outcome != "human":
+            await api.room.remove_participant(RoomParticipantIdentity(room=room, identity=draft_id))
+    except (Exception, asyncio.CancelledError):
+        if attempted:
+            try:
+                await api.room.remove_participant(RoomParticipantIdentity(room=room, identity=draft_id))
+            except Exception:
+                store.append_audit(
+                    actor="dialer", action="callback.cleanup_unconfirmed", target_id=draft_id, details={}
+                )
+        transition("failed_retryable", "manual reconciliation required")
+        raise
+    transition("posted", outcome)
+    return outcome
