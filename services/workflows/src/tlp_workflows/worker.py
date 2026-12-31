@@ -13,7 +13,13 @@ from tlp_core.surreal_store import SurrealStore
 from tlp_core.tools import TLPToolContext
 from tlp_workflows.activities import TLPActivities, activity_list
 from tlp_workflows.config import TemporalSettings, connect_temporal_client
-from tlp_workflows.workflows import DraftPostingWorkflow, LeadToQuoteToContractWorkflow
+from tlp_workflows.workflows import (
+    DraftPostingWorkflow,
+    HoldbackAndArChaserWorkflow,
+    LeadToQuoteToContractWorkflow,
+    PreDispatchAndDailyBriefWorkflow,
+    TimesheetBrowserFallbackWorkflow,
+)
 
 logger = logging.getLogger("tlp_workflows")
 
@@ -24,7 +30,13 @@ def build_worker(client: object, *, task_queue: str, tool_ctx: TLPToolContext) -
     return Worker(
         client,  # type: ignore[arg-type]
         task_queue=task_queue,
-        workflows=[LeadToQuoteToContractWorkflow, DraftPostingWorkflow],
+        workflows=[
+            LeadToQuoteToContractWorkflow,
+            DraftPostingWorkflow,
+            TimesheetBrowserFallbackWorkflow,
+            PreDispatchAndDailyBriefWorkflow,
+            HoldbackAndArChaserWorkflow,
+        ],
         activities=activity_list(activities),
     )
 

@@ -1,4 +1,4 @@
-"""Durable Temporal workflows implementing Christine's TLP Lead Management & Draft Posting flows."""
+"""Durable Temporal workflows implementing Christine's TLP Lead Management, Posting, Timesheet Fallback, Pre-Dispatch, and AR Chaser flows."""
 
 from __future__ import annotations
 
@@ -12,8 +12,14 @@ with workflow.unsafe.imports_passed_through():
     from tlp_workflows.models import (
         DraftPostingInput,
         DraftPostingResult,
+        HoldbackArChaserInput,
+        HoldbackArChaserResult,
         LeadWorkflowInput,
         LeadWorkflowState,
+        PreDispatchBriefInput,
+        PreDispatchBriefResult,
+        TimesheetFallbackInput,
+        TimesheetFallbackResult,
     )
 
 _ACTIVITY_RETRY = RetryPolicy(
@@ -156,7 +162,17 @@ class LeadToQuoteToContractWorkflow:
             return self._state
 
         self._state.stage = "scheduled_and_work"
-        await self._audit("scheduled_and_work", "BN scheduled project and issued cost-free Work Order")
+        job_number = f"JOB-{workflow.info().workflow_id}"
+        self._state.work_order_draft_id = await workflow.execute_activity(
+            "tlp_generate_work_order_doc",
+            args=[req, job_number],
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=_ACTIVITY_RETRY,
+        )
+        await self._audit(
+            "scheduled_and_work",
+            f"BN scheduled project and issued cost-free Work Order {self._state.work_order_draft_id}",
+        )
 
         self._state.stage = "payment_collection"
         await workflow.wait_condition(lambda: self._payment_collected)
@@ -200,4 +216,105 @@ class DraftPostingWorkflow:
         )
 
 
-__all__ = ["DraftPostingWorkflow", "LeadToQuoteToContractWorkflow"]
+@workflow.defn(name="TimesheetBrowserFallbackWorkflow")
+class TimesheetBrowserFallbackWorkflow:
+    """Durable isolated-VM Jobber timesheet fallback with pre-submit dedup, MFA pause, and post-submit verification."""
+
+    def __init__(self) -> None:
+        self._operator_verified: bool | None = None
+        self._operator_note: str = ""
+
+    @workflow.signal
+    def operator_resolved(self, verified: bool, note: str = "") -> None:
+        self._operator_verified = verified
+        self._operator_note = note
+
+    @workflow.run
+    async def run(self, req: TimesheetFallbackInput) -> TimesheetFallbackResult:
+        already_posted = await workflow.execute_activity(
+            "tlp_timesheet_dedup_check",
+            args=[req],
+            start_to_close_timeout=timedelta(seconds=30),
+            retry_policy=_ACTIVITY_RETRY,
+        )
+        if already_posted:
+            return TimesheetFallbackResult(
+                draft_id=req.draft_id,
+                status="already_posted",
+                verified=True,
+                note="Skipped duplicate submission; draft already posted.",
+            )
+
+        submit_res = await workflow.execute_activity(
+            "tlp_timesheet_browser_submit",
+            args=[req],
+            start_to_close_timeout=timedelta(seconds=90),
+            retry_policy=_ACTIVITY_RETRY,
+        )
+        human_intervened = False
+        external_ref = str(submit_res.get("external_ref", ""))
+
+        if submit_res.get("needs_human_intervention"):
+            human_intervened = True
+            await workflow.wait_condition(lambda: self._operator_verified is not None)
+            if not self._operator_verified:
+                return TimesheetFallbackResult(
+                    draft_id=req.draft_id,
+                    status="escalated_aborted",
+                    verified=False,
+                    human_intervened=True,
+                    note=self._operator_note or "Operator aborted timesheet submission.",
+                )
+            external_ref = external_ref or f"jobber-operator-{req.job_number}-{req.work_date}"
+
+        verified = await workflow.execute_activity(
+            "tlp_timesheet_verify_and_mark_posted",
+            args=[req, external_ref],
+            start_to_close_timeout=timedelta(seconds=60),
+            retry_policy=_ACTIVITY_RETRY,
+        )
+        return TimesheetFallbackResult(
+            draft_id=req.draft_id,
+            status="posted",
+            verified=bool(verified),
+            human_intervened=human_intervened,
+            external_ref=external_ref,
+            note=self._operator_note or "Verified in Jobber and marked posted.",
+        )
+
+
+@workflow.defn(name="PreDispatchAndDailyBriefWorkflow")
+class PreDispatchAndDailyBriefWorkflow:
+    """Scheduled 72h pre-dispatch gate audit + role-scoped Foreman/Barbara/David daily briefs."""
+
+    @workflow.run
+    async def run(self, req: PreDispatchBriefInput) -> PreDispatchBriefResult:
+        return await workflow.execute_activity(
+            "tlp_run_predispatch_and_briefs",
+            args=[req],
+            start_to_close_timeout=timedelta(seconds=60),
+            retry_policy=_ACTIVITY_RETRY,
+        )
+
+
+@workflow.defn(name="HoldbackAndArChaserWorkflow")
+class HoldbackAndArChaserWorkflow:
+    """Scheduled holdback release tracker + overdue AR reminder draft stager (never sends live emails)."""
+
+    @workflow.run
+    async def run(self, req: HoldbackArChaserInput) -> HoldbackArChaserResult:
+        return await workflow.execute_activity(
+            "tlp_chase_holdbacks_and_ar",
+            args=[req],
+            start_to_close_timeout=timedelta(seconds=60),
+            retry_policy=_ACTIVITY_RETRY,
+        )
+
+
+__all__ = [
+    "DraftPostingWorkflow",
+    "HoldbackAndArChaserWorkflow",
+    "LeadToQuoteToContractWorkflow",
+    "PreDispatchAndDailyBriefWorkflow",
+    "TimesheetBrowserFallbackWorkflow",
+]

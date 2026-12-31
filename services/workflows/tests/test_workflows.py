@@ -7,9 +7,21 @@ from temporalio.contrib.pydantic import pydantic_data_converter
 from tlp_core.surreal_store import SurrealStore
 from tlp_core.tools import TLPToolContext
 from tlp_workflows.config import TemporalSettings
-from tlp_workflows.models import DraftPostingInput, LeadWorkflowInput
+from tlp_workflows.models import (
+    DraftPostingInput,
+    HoldbackArChaserInput,
+    LeadWorkflowInput,
+    PreDispatchBriefInput,
+    TimesheetFallbackInput,
+)
 from tlp_workflows.worker import build_worker
-from tlp_workflows.workflows import DraftPostingWorkflow, LeadToQuoteToContractWorkflow
+from tlp_workflows.workflows import (
+    DraftPostingWorkflow,
+    HoldbackAndArChaserWorkflow,
+    LeadToQuoteToContractWorkflow,
+    PreDispatchAndDailyBriefWorkflow,
+    TimesheetBrowserFallbackWorkflow,
+)
 
 
 def test_temporal_settings_cloud_auto_enables_tls(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -69,6 +81,7 @@ async def test_lead_to_quote_to_contract_and_draft_posting_workflows() -> None:
                 final_state = await handle.result()
                 assert final_state.stage == "completed"
                 assert final_state.quote_draft_id.startswith("drf_")
+                assert final_state.work_order_draft_id.startswith("drf_")
                 assert final_state.review_requested is True
                 assert final_state.receipt_draft_id == "rcp_001"
 
@@ -113,5 +126,142 @@ async def test_lead_to_quote_to_contract_and_draft_posting_workflows() -> None:
                 assert post_res.final_state == "posted"
                 assert post_res.external_id.startswith("qbo-dryrun-")
                 assert store.get_draft(draft["draft_id"])["state"] == "posted"  # type: ignore[index]
+
+                # 4. TimesheetBrowserFallbackWorkflow: happy path + dedup + MFA escalation
+                ts_draft = store.create_draft(
+                    draft_type="crew_hours",
+                    payload={"worker": "Marco", "job": "J-418", "hours": 8.0},
+                    created_by_phone="+14165550004",
+                    audit_actor="+14165550004",
+                    audit_action="test.crew_hours",
+                )
+                store.transition_draft(
+                    ts_draft["draft_id"],
+                    expected_content_hash=ts_draft["content_hash"],
+                    new_state="approved",
+                    actor="barbara",
+                    actor_role="office",
+                )
+                ts_in = TimesheetFallbackInput(
+                    draft_id=ts_draft["draft_id"],
+                    expected_content_hash=ts_draft["content_hash"],
+                    worker_name="Marco",
+                    job_number="J-418",
+                    work_date="2026-05-15",
+                    hours=8.0,
+                    dry_run=True,
+                )
+                ts_res = await env.client.execute_workflow(
+                    TimesheetBrowserFallbackWorkflow.run,
+                    ts_in,
+                    id=f"ts-happy-{ts_draft['draft_id']}",
+                    task_queue=task_queue,
+                )
+                assert ts_res.status == "posted"
+                assert ts_res.verified is True
+                assert store.get_draft(ts_draft["draft_id"])["state"] == "posted"  # type: ignore[index]
+
+                # Re-running on already-posted draft skips duplicate submission
+                ts_dup = await env.client.execute_workflow(
+                    TimesheetBrowserFallbackWorkflow.run,
+                    ts_in,
+                    id=f"ts-dup-{ts_draft['draft_id']}",
+                    task_queue=task_queue,
+                )
+                assert ts_dup.status == "already_posted"
+
+                # MFA escalation path: pauses for operator_resolved signal, then verifies & posts
+                mfa_draft = store.create_draft(
+                    draft_type="crew_hours",
+                    payload={"worker": "Luis", "job": "J-419", "hours": 7.5},
+                    created_by_phone="+14165550004",
+                    audit_actor="+14165550004",
+                    audit_action="test.crew_hours",
+                )
+                store.transition_draft(
+                    mfa_draft["draft_id"],
+                    expected_content_hash=mfa_draft["content_hash"],
+                    new_state="approved",
+                    actor="barbara",
+                    actor_role="office",
+                )
+                mfa_handle = await env.client.start_workflow(
+                    TimesheetBrowserFallbackWorkflow.run,
+                    TimesheetFallbackInput(
+                        draft_id=mfa_draft["draft_id"],
+                        expected_content_hash=mfa_draft["content_hash"],
+                        worker_name="Luis",
+                        job_number="J-419",
+                        work_date="2026-05-15",
+                        hours=7.5,
+                        dry_run=True,
+                        simulate_mfa_challenge=True,
+                    ),
+                    id=f"ts-mfa-{mfa_draft['draft_id']}",
+                    task_queue=task_queue,
+                )
+                await mfa_handle.signal(
+                    TimesheetBrowserFallbackWorkflow.operator_resolved,
+                    args=[True, "Completed Jobber MFA and verified entry"],
+                )
+                mfa_res = await mfa_handle.result()
+                assert mfa_res.status == "posted"
+                assert mfa_res.human_intervened is True
+                assert store.get_draft(mfa_draft["draft_id"])["state"] == "posted"  # type: ignore[index]
+
+                # 5. PreDispatchAndDailyBriefWorkflow
+                pd_res = await env.client.execute_workflow(
+                    PreDispatchAndDailyBriefWorkflow.run,
+                    PreDispatchBriefInput(
+                        upcoming_jobs=[
+                            {
+                                "job_number": "J-500",
+                                "service_address": "500 Bloor St",
+                                "hours_until_start": 36,
+                                "contract_signed": True,
+                                "deposit_received": False,
+                                "materials_confirmed": True,
+                                "bin_confirmed": True,
+                                "subcontractor_assigned": True,
+                            }
+                        ]
+                    ),
+                    id="predispatch-daily-test",
+                    task_queue=task_queue,
+                )
+                assert pd_res.blocked_count == 1
+                assert pd_res.blocked_job_numbers == ["J-500"]
+                assert set(pd_res.brief_roles_generated) == {"foreman", "office", "owner"}
+
+                # 6. HoldbackAndArChaserWorkflow (draft-only reminders)
+                ar_res = await env.client.execute_workflow(
+                    HoldbackAndArChaserWorkflow.run,
+                    HoldbackArChaserInput(
+                        as_of_date="2026-05-15",
+                        holdbacks=[
+                            {
+                                "job_number": "J-10",
+                                "customer_name": "Condo A",
+                                "amount": 4000.0,
+                                "release_date": "2026-05-10",
+                            }
+                        ],
+                        invoices=[
+                            {
+                                "invoice_number": "INV-900",
+                                "customer_email": "sarah@example.com",
+                                "balance_due": 1200.0,
+                                "days_overdue": 14,
+                                "status": "overdue",
+                            }
+                        ],
+                    ),
+                    id="holdback-ar-test",
+                    task_queue=task_queue,
+                )
+                assert ar_res.total_held == 4000.0
+                assert ar_res.releasable_holdback_count == 1
+                assert ar_res.overdue_invoice_count == 1
+                assert len(ar_res.staged_reminder_draft_ids) == 1
     finally:
         store.close()

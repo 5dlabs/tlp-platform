@@ -66,6 +66,25 @@ TOOL_ROLES: dict[str, frozenset[Role]] = {
     "propose_customer_email_draft": frozenset({"office", "owner", "admin"}),
     "reports_analyze_waste_and_variance": frozenset({"owner", "admin"}),
     "generate_daily_brief": frozenset({"foreman", "office", "owner", "admin"}),
+    # Branded TLP document generators (draft-only)
+    "generate_quote_document": frozenset({"office", "owner", "admin"}),
+    "generate_contract_document": frozenset({"office", "owner", "admin"}),
+    "generate_work_order_document": frozenset({"foreman", "office", "owner", "admin"}),
+    "generate_invoice_document": frozenset({"office", "owner", "admin"}),
+    "generate_receipt_document": frozenset({"office", "owner", "admin"}),
+    "generate_letterhead_document": frozenset({"office", "owner", "admin"}),
+    # Christine's operational & executive query tools
+    "leads_list_unanswered": frozenset({"office", "owner", "admin"}),
+    "quotes_list_stale_and_close_rate": frozenset({"office", "owner", "admin"}),
+    "leads_list_seasonal_callbacks": frozenset({"office", "owner", "admin"}),
+    "materials_lookup_job_spec": frozenset({"foreman", "office", "owner", "admin"}),
+    "dispatch_check_readiness": frozenset({"foreman", "office", "owner", "admin"}),
+    "vendors_find_preferred": frozenset({"foreman", "office", "owner", "admin"}),
+    "equipment_maintenance_status": frozenset({"foreman", "office", "owner", "admin"}),
+    "address_get_dossier": frozenset({"office", "owner", "admin"}),
+    "warranty_list_and_log_deficiency": frozenset({"office", "owner", "admin"}),
+    "holdbacks_list_status": frozenset({"office", "owner", "admin"}),
+    "tax_estimate_net_hst": frozenset({"owner", "admin"}),
 }
 
 

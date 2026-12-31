@@ -7,15 +7,27 @@ deterministic workflow sandbox can import ``tlp_workflows.workflows`` cleanly.
 from tlp_workflows.models import (
     DraftPostingInput,
     DraftPostingResult,
+    HoldbackArChaserInput,
+    HoldbackArChaserResult,
     LeadStage,
     LeadWorkflowInput,
     LeadWorkflowState,
+    PreDispatchBriefInput,
+    PreDispatchBriefResult,
+    TimesheetFallbackInput,
+    TimesheetFallbackResult,
 )
 
 __all__ = [
     "DraftPostingInput",
     "DraftPostingResult",
+    "HoldbackArChaserInput",
+    "HoldbackArChaserResult",
     "LeadStage",
     "LeadWorkflowInput",
     "LeadWorkflowState",
+    "PreDispatchBriefInput",
+    "PreDispatchBriefResult",
+    "TimesheetFallbackInput",
+    "TimesheetFallbackResult",
 ]

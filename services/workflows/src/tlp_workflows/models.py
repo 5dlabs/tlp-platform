@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -74,10 +74,76 @@ class DraftPostingResult(BaseModel):
     external_id: str = ""
 
 
+class TimesheetFallbackInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    draft_id: str = Field(min_length=1, max_length=120)
+    expected_content_hash: str = Field(min_length=1, max_length=128)
+    worker_name: str = Field(min_length=1, max_length=120)
+    job_number: str = Field(min_length=1, max_length=80)
+    work_date: str = Field(min_length=8, max_length=32)
+    hours: float = Field(gt=0, le=24)
+    dry_run: bool = True
+    simulate_mfa_challenge: bool = False
+
+
+class TimesheetFallbackResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    draft_id: str
+    status: Literal["posted", "already_posted", "escalated_aborted"]
+    verified: bool
+    human_intervened: bool = False
+    external_ref: str = ""
+    note: str = ""
+
+
+class PreDispatchBriefInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    upcoming_jobs: list[dict[str, Any]] = Field(default_factory=list)
+    within_hours: int = Field(default=72, ge=1, le=336)
+    overdue_invoices: list[dict[str, Any]] = Field(default_factory=list)
+    variance_rows: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PreDispatchBriefResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ready_count: int
+    blocked_count: int
+    blocked_job_numbers: list[str] = Field(default_factory=list)
+    brief_roles_generated: list[str] = Field(default_factory=list)
+
+
+class HoldbackArChaserInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    holdbacks: list[dict[str, Any]] = Field(default_factory=list)
+    invoices: list[dict[str, Any]] = Field(default_factory=list)
+    as_of_date: str = Field(default="", max_length=32)
+    stage_reminder_drafts: bool = True
+
+
+class HoldbackArChaserResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    total_held: float
+    releasable_holdback_count: int
+    overdue_invoice_count: int
+    staged_reminder_draft_ids: list[str] = Field(default_factory=list)
+
+
 __all__ = [
     "DraftPostingInput",
     "DraftPostingResult",
+    "HoldbackArChaserInput",
+    "HoldbackArChaserResult",
     "LeadStage",
     "LeadWorkflowInput",
     "LeadWorkflowState",
+    "PreDispatchBriefInput",
+    "PreDispatchBriefResult",
+    "TimesheetFallbackInput",
+    "TimesheetFallbackResult",
 ]
