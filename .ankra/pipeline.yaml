@@ -52,14 +52,33 @@ stages:
       provenance: true
       sbom: true
 
+  - name: "scan"
+    kind: "scan"
+    with:
+      image_gate: "app"
+      semgrep_config: "p/default p/docker p/github-actions p/python"
+    needs:
+      - "build"
+    network: "egress-https"
+    scan:
+      scanners:
+        - "semgrep"
+        - "checkov"
+        - "trivy"
+      fail_on:
+        checkov: "none"
+        semgrep: "error"
+        trivy: "app"
+
   - name: "gate"
     kind: "gate"
     needs:
-      - "build"
+      - "scan"
     gate:
       require_stages:
         - "pytest"
         - "build"
+        - "scan"
 
   - name: "publish"
     kind: "publish"
