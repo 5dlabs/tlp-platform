@@ -7,6 +7,7 @@ requires-python = ">=3.12"
 dependencies = [
     "tlp-core",
     "tlp-webhooks",
+    "tlp-workflows",
     "tlp-livekit-agent",
     "tlp-openai-sip",
 ]
@@ -22,6 +23,7 @@ dev = [
 members = [
     "packages/tlp_core",
     "services/webhooks",
+    "services/workflows",
     "agents/livekit",
     "agents/openai_sip",
 ]
@@ -29,6 +31,7 @@ members = [
 [tool.uv.sources]
 tlp-core = { workspace = true }
 tlp-webhooks = { workspace = true }
+tlp-workflows = { workspace = true }
 tlp-livekit-agent = { workspace = true }
 tlp-openai-sip = { workspace = true }
 
@@ -38,6 +41,7 @@ asyncio_default_fixture_loop_scope = "function"
 testpaths = [
     "packages/tlp_core/tests",
     "services/webhooks/tests",
+    "services/workflows/tests",
     "agents/livekit/tests",
     "agents/openai_sip/tests",
 ]

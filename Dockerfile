@@ -10,6 +10,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock .python-version ./
 COPY packages/tlp_core/pyproject.toml packages/tlp_core/pyproject.toml
 COPY services/webhooks/pyproject.toml services/webhooks/pyproject.toml
+COPY services/workflows/pyproject.toml services/workflows/pyproject.toml
 COPY agents/livekit/pyproject.toml agents/livekit/pyproject.toml
 COPY agents/openai_sip/pyproject.toml agents/openai_sip/pyproject.toml
 
