@@ -34,6 +34,7 @@ from livekit.protocol import sip as proto_sip
 
 from tlp_core.security import normalize_phone_e164
 from tlp_core.store import Store
+from tlp_core.surreal_store import SurrealStore
 from tlp_core.tools import (
     TOOL_NAMES,
     TLPToolContext,
@@ -327,8 +328,9 @@ class LeadIntakeAgent(Agent):
     @function_tool
     async def return_to_triage(self, context: TLPRunContext) -> Agent:
         """Return conversation control to TriageAgent."""
-        del context
-        return TriageAgent(chat_ctx=self.chat_ctx)
+        data = context.userdata
+        worker = data.tool_ctx.store.get_active_worker(data.caller_phone)
+        return TriageAgent(chat_ctx=self.chat_ctx, allow_crew_handoff=worker is not None)
 
 
 class CrewUpdateAgent(Agent):
@@ -391,8 +393,9 @@ class CrewUpdateAgent(Agent):
     @function_tool
     async def return_to_triage(self, context: TLPRunContext) -> Agent:
         """Return conversation control to TriageAgent."""
-        del context
-        return TriageAgent(chat_ctx=self.chat_ctx)
+        data = context.userdata
+        worker = data.tool_ctx.store.get_active_worker(data.caller_phone)
+        return TriageAgent(chat_ctx=self.chat_ctx, allow_crew_handoff=worker is not None)
 
 
 def registered_domain_tool_names() -> set[str]:
@@ -408,6 +411,20 @@ def registered_domain_tool_names() -> set[str]:
     return names
 
 
+def _open_store() -> Store | SurrealStore:
+    url = os.getenv("TLP_SURREAL_URL", "").strip()
+    return SurrealStore(url) if url else Store(os.getenv("TLP_DB_PATH", "./tlp_dev.sqlite3"))
+
+
+def _room_options(sip_caller: bool) -> room_io.RoomOptions:
+    return room_io.RoomOptions(
+        video_input=not sip_caller,
+        audio_input=room_io.AudioInputOptions(
+            noise_cancellation=noise_cancellation.BVCTelephony(),
+        ),
+    )
+
+
 def create_server(tool_ctx: TLPToolContext | None = None) -> AgentServer:
     """Create the LiveKit AgentServer using LiveKit Inference, TurnDetector, and BVCTelephony."""
     server = AgentServer()
@@ -415,9 +432,8 @@ def create_server(tool_ctx: TLPToolContext | None = None) -> AgentServer:
     @server.rtc_session(agent_name="tlp-livekit-agent")
     async def entrypoint(ctx: JobContext) -> None:
         await ctx.connect()
-        local_store: Store | None = None
         if tool_ctx is None:
-            local_store = Store(os.getenv("TLP_DB_PATH", "./tlp_dev.sqlite3"))
+            local_store = _open_store()
             seed_file = os.getenv("TLP_SEED_FILE", "")
             if seed_file:
                 local_store.seed_from_file(seed_file)
@@ -497,11 +513,7 @@ def create_server(tool_ctx: TLPToolContext | None = None) -> AgentServer:
             agent=initial_agent,
             room=ctx.room,
             record=build_recording_options(),
-            room_options=room_io.RoomOptions(
-                audio_input=room_io.AudioInputOptions(
-                    noise_cancellation=noise_cancellation.BVCTelephony(),
-                ),
-            ),
+            room_options=_room_options(sip_caller),
         )
 
         bg_audio = build_background_audio()
