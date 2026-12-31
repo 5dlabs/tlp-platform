@@ -19,14 +19,18 @@ from openai import NotFoundError
 from tlp_core.store import Store
 from tlp_core.surreal_store import SurrealStore
 from tlp_core.tools import TLPToolContext
-from tlp_openai_sip.agent import create_outbound_call, hangup_call
+from tlp_openai_sip.agent import create_webrtc_call, hangup_call
 from tlp_openai_sip.guardrails import (
     draft_only_tool_input_guardrail,
     prompt_injection_input_guardrail,
     scrub_sensitive_tool_output_guardrail,
     sensitive_leak_guardrail,
 )
-from tlp_openai_sip.mcp_client import build_tlp_mcp_server, make_caller_tool_filter
+from tlp_openai_sip.mcp_client import (
+    build_tlp_mcp_server,
+    make_approval_policy,
+    make_caller_tool_filter,
+)
 from tlp_openai_sip.memory import SurrealSession, build_compaction_session
 from tlp_openai_sip.multimodal import (
     IsolatedVMComputer,
@@ -34,6 +38,7 @@ from tlp_openai_sip.multimodal import (
     build_photo_annotation_agent,
     build_receipt_ocr_agent,
     build_sms_parser_agent,
+    extract_and_save_annotated_photos,
     extract_sms_crew_update,
 )
 from tlp_openai_sip.tracing import TLPAuditTracingProcessor
@@ -51,10 +56,10 @@ class _FakeCallsAPI:
             raise NotFoundError("not found", response=httpx.Response(404, request=req), body=None)
         self.hangups.append(call_id)
 
-    async def create(self, *, sdp: str, session: dict[str, Any] | None = None) -> dict[str, Any]:
+    async def create(self, *, sdp: str, session: dict[str, Any] | None = None) -> httpx.Response:
         payload = {"sdp": sdp, "session": session}
         self.created.append(payload)
-        return {"ok": True}
+        return httpx.Response(200, content=b"v=0\r\no=- answer", headers={"content-type": "application/sdp"})
 
 
 class _FakeOpenAI:
@@ -63,7 +68,7 @@ class _FakeOpenAI:
         self.realtime = SimpleNamespace(calls=self.calls)
 
 
-async def test_hangup_and_create_outbound_call() -> None:
+async def test_hangup_and_create_webrtc_call() -> None:
     client = _FakeOpenAI()
     assert await hangup_call(client, "call_1") is True  # type: ignore[arg-type]
     assert client.calls.hangups == ["call_1"]
@@ -71,8 +76,9 @@ async def test_hangup_and_create_outbound_call() -> None:
     client_404 = _FakeOpenAI(hangup_404=True)
     assert await hangup_call(client_404, "call_gone") is False  # type: ignore[arg-type]
 
-    res = await create_outbound_call(client, sdp="v=0", session_payload={"type": "realtime"})  # type: ignore[arg-type]
-    assert res == {"ok": True}
+    res = await create_webrtc_call(client, sdp="v=0", session_payload={"type": "realtime"})  # type: ignore[arg-type]
+    assert res.status_code == 200
+    assert b"answer" in res.content
     assert client.calls.created == [{"sdp": "v=0", "session": {"type": "realtime"}}]
 
 
@@ -112,11 +118,20 @@ async def test_four_layer_guardrails() -> None:
     )
     assert in_ok.behavior["type"] == "allow"
 
-    # 4. Tool output guardrail
+    # 4. Tool output guardrail (text regex + JSON key scrub for JobRecordModel budgets)
     out_res = scrub_sensitive_tool_output_guardrail.guardrail_function(
         ToolOutputGuardrailData(context=ok_tc, agent=None, output={"note": "subcontractor cost is $50"})  # type: ignore[arg-type]
     )
     assert out_res.behavior["type"] == "reject_content"
+
+    key_res = scrub_sensitive_tool_output_guardrail.guardrail_function(
+        ToolOutputGuardrailData(
+            context=ok_tc,  # type: ignore[arg-type]
+            agent=None,  # type: ignore[arg-type]
+            output={"job_number": "TLP-1042", "budgets": {"subcontractors": 1200.0}},
+        )
+    )
+    assert key_res.behavior["type"] == "reject_content"
 
 
 async def test_surreal_session_round_trip_and_max_items() -> None:
@@ -130,11 +145,14 @@ async def test_surreal_session_round_trip_and_max_items() -> None:
                 {"role": "user", "content": "three"},
             ]
         )
+        # Trimming drops oldest items and keeps the newest max_items turns.
         items = await sess.get_items()
         assert len(items) == 2
-        assert items[0]["content"] == "one"
+        assert items[0]["content"] == "two"
+        assert items[1]["content"] == "three"
+        assert await sess.get_items(limit=1) == [{"role": "user", "content": "three"}]
         popped = await sess.pop_item()
-        assert popped == {"role": "assistant", "content": "two"}
+        assert popped == {"role": "user", "content": "three"}
         await sess.clear_session()
         assert await sess.get_items() == []
 
@@ -168,6 +186,8 @@ def test_mcp_dynamic_tool_filter_and_server_builder() -> None:
     assert server.name == "tlp-mcp"
     assert len(server.tool_input_guardrails) == 1
     assert len(server.tool_output_guardrails) == 1
+    policy = make_approval_policy()
+    assert policy == {"always": {"tool_names": ["create_quote_request", "log_crew_update_draft"]}}
 
 
 async def test_multimodal_agents_and_isolated_vm_boundary() -> None:
@@ -184,18 +204,56 @@ async def test_multimodal_agents_and_isolated_vm_boundary() -> None:
     with pytest.raises(RuntimeError, match="isolated remote VM"):
         await vm.screenshot()
 
-    ctx = TLPToolContext(store=Store(":memory:"))
+    store = Store(":memory:")
+    store.upsert_worker("+14165550199", "Marco", role="mason")
+    ctx = TLPToolContext(store=store)
     sms_agent = build_sms_parser_agent(ctx)
     assert sms_agent.output_type is not None
 
-    receipt_agent = build_receipt_ocr_agent(ctx)
+    # Server-side SHA-256 + trusted worker phone binding & durable dedup
+    receipt_agent = build_receipt_ocr_agent(
+        ctx, trusted_worker_phone="+14165550199", media_sha256="deadbeef12345678"
+    )
     assert receipt_agent.output_type is not None
+    receipt_tool = receipt_agent.tools[0]
+    import json as _json
 
+    r_args = _json.dumps(
+        {"vendor": "Home Depot", "expense_date": "2026-12-30", "total_amount": 112.5, "category": "materials"}
+    )
+    tc = ToolContext(context=None, tool_name="save_receipt_expense_draft", tool_call_id="rc1", tool_arguments=r_args)
+    r1 = await receipt_tool.on_invoke_tool(tc, r_args)
+    r1_obj = _json.loads(r1) if isinstance(r1, str) else r1
+    assert r1_obj["ok"] is True
+    saved_rc = store.get_draft(r1_obj["draft_id"])
+    assert saved_rc is not None and saved_rc.draft_type == "receipt_expense"
+    r2 = await receipt_tool.on_invoke_tool(tc, r_args)
+    r2_obj = _json.loads(r2) if isinstance(r2, str) else r2
+    assert r2_obj["error"] == "duplicate_receipt"
+
+    # Photo annotation extracts real image_generation_call.result server-side
     photo_agent = build_photo_annotation_agent(ctx)
     assert any(isinstance(t, ImageGenerationTool) for t in photo_agent.tools)
+    fake_run_result = SimpleNamespace(
+        new_items=[
+            SimpleNamespace(raw_item={"type": "image_generation_call", "result": "iVBORw0KGgo="})
+        ]
+    )
+    saved_photos = extract_and_save_annotated_photos(
+        ctx,
+        fake_run_result,
+        original_ref="twilio://MM123",
+        instruction="Circle spalled bricks",
+        trusted_worker_phone="+14165550199",
+        job_reference="TLP-1042",
+    )
+    assert len(saved_photos) == 1
+    photo_draft = store.get_draft(saved_photos[0]["draft_id"])
+    assert photo_draft is not None and photo_draft.draft_type == "annotated_photo"
 
     office = build_office_assistant_agent(
         ctx,
+        trusted_actor_phone="+14165550100",
         vector_store_ids=["vs_tlp_1"],
         enable_web_search=True,
         enable_code_interpreter=True,
@@ -207,18 +265,46 @@ async def test_multimodal_agents_and_isolated_vm_boundary() -> None:
     assert any(isinstance(t, ComputerTool) for t in office.tools)
     email_tool = next(t for t in office.tools if getattr(t, "name", "") == "propose_customer_email_draft")
     assert email_tool.needs_approval is True
+    e_args = _json.dumps(
+        {"job_number": "TLP-1042", "template_type": "update", "subject": "Update", "body_summary": "Ready Thursday"}
+    )
+    e_tc = ToolContext(context=None, tool_name="propose_customer_email_draft", tool_call_id="em1", tool_arguments=e_args)
+    e_res = await email_tool.on_invoke_tool(e_tc, e_args)
+    e_obj = _json.loads(e_res) if isinstance(e_res, str) else e_res
+    email_draft = store.get_draft(e_obj["draft_id"])
+    assert email_draft is not None and email_draft.draft_type == "customer_email"
 
 
 def test_audit_tracing_processor_redacts_transcripts_by_default() -> None:
     store = Store(":memory:")
     proc = TLPAuditTracingProcessor(store=store, log_transcripts=False)
+    fake_trace = SimpleNamespace(trace_id="tr_1")
+    proc.on_trace_start(fake_trace)  # type: ignore[arg-type]
     fake_span = SimpleNamespace(
         trace_id="tr_1",
         span_id="sp_1",
-        span_data=SimpleNamespace(type="function", name="lookup_job_status", input="secret text", output="secret out"),
+        span_data=SimpleNamespace(
+            type="generation",
+            name="lookup_job_status",
+            input=object(),
+            output="secret out",
+            usage={"input_tokens": 100, "output_tokens": 25},
+        ),
     )
     proc.on_span_end(fake_span)  # type: ignore[arg-type]
     assert len(proc.events) == 1
     assert "input" not in proc.events[0]
     assert "output" not in proc.events[0]
-    assert len(store.list_audit_events()) == 1
+    assert proc.events[0]["usage"] == {"input_tokens": 100, "output_tokens": 25, "total_tokens": 125}
+    # One summary audit row emitted on trace end (not per span)
+    assert len(store.list_audit_events()) == 0
+    proc.on_trace_end(fake_trace)  # type: ignore[arg-type]
+    audits = store.list_audit_events()
+    assert len(audits) == 1
+    assert audits[0].action == "trace.completed"
+    assert audits[0].details["usage"]["total_tokens"] == 125
+
+    # Opt-in transcript logging handles non-JSON objects safely via default=str
+    proc_verbose = TLPAuditTracingProcessor(store=store, log_transcripts=True)
+    proc_verbose.on_span_end(fake_span)  # type: ignore[arg-type]
+    assert isinstance(proc_verbose.events[0]["input"], str)

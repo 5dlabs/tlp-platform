@@ -68,7 +68,7 @@ class CallTransferRequest(BaseModel):
 class IntakeEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    source: Literal["twilio_sms", "openai_sip", "livekit_sip"]
+    source: Literal["twilio_sms", "openai_sip", "livekit_sip", "receipt_sha256"]
     external_id: str = Field(min_length=1, max_length=160)
     caller_phone: str = Field(default="", max_length=32)
     payload: dict[str, Any] = Field(default_factory=dict)
@@ -80,15 +80,34 @@ class WorkerRecord(BaseModel):
 
     phone_e164: str
     name: str
+    first_name: str = ""
+    last_name: str = ""
+    email: str = ""
     role: str = "crew"
     active: bool = True
+
+
+ExtendedDraftType = Literal[
+    "quote_request",
+    "crew_update",
+    "office_transfer",
+    "job_create",
+    "bill",
+    "purchase",
+    "deposit_payment",
+    "invoice",
+    "labour_hours",
+    "receipt_expense",
+    "annotated_photo",
+    "customer_email",
+]
 
 
 class DraftRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     draft_id: str
-    draft_type: Literal["quote_request", "crew_update", "office_transfer"]
+    draft_type: ExtendedDraftType
     state: Literal["pending_office_review"] = "pending_office_review"
     content_hash: str
     payload: dict[str, Any]
@@ -118,21 +137,6 @@ DraftState = Literal[
     "posted",
     "failed_retryable",
     "blocked_closed_period",
-]
-
-ExtendedDraftType = Literal[
-    "quote_request",
-    "crew_update",
-    "office_transfer",
-    "job_create",
-    "bill",
-    "purchase",
-    "deposit_payment",
-    "invoice",
-    "labour_hours",
-    "receipt_expense",
-    "annotated_photo",
-    "customer_email",
 ]
 
 QuotaMode = Literal[

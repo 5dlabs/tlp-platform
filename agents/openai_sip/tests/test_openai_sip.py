@@ -208,6 +208,19 @@ async def test_office_transfer_tool_invokes_sip_refer() -> None:
     assert result["sip_transferred"] is True
     assert fake_client.calls_api.referred == [("rtc_ref_1", "tel:+14165550100")]
 
+    # Failed SIP REFER must surface an error rather than claiming success
+    fail_client = _FakeOpenAIClient(fail_refer=True)
+    fail_triage, _, _ = build_agents(
+        ctx,
+        "+14165550123",
+        call_id="rtc_ref_fail",
+        openai_client=fail_client,  # type: ignore[arg-type]
+    )
+    fail_tool = next(t for t in fail_triage.tools if t.name == "request_office_transfer")
+    fail_raw = await fail_tool.on_invoke_tool(tool_ctx, args_json)
+    fail_res = json.loads(fail_raw) if isinstance(fail_raw, str) else fail_raw
+    assert fail_res["sip_transferred"] is False
+
 
 async def test_accept_call_404_and_reject_call() -> None:
     client_404 = _FakeOpenAIClient(accept_404=True)

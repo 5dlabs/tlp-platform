@@ -35,12 +35,11 @@ class SurrealSession(SessionABC):
     async def add_items(self, items: list[TResponseInputItem]) -> None:
         if not items:
             return
-        self._store.add_memory_items(self.session_id, list(items))
-        if self._max_items is not None and self._max_items > 0:
-            current = self._store.get_memory_items(self.session_id)
-            while len(current) > self._max_items:
-                self._store.pop_memory_item(self.session_id)
-                current = self._store.get_memory_items(self.session_id)
+        existing = self._store.get_memory_items(self.session_id)
+        merged = existing + list(items)
+        if self._max_items is not None and self._max_items > 0 and len(merged) > self._max_items:
+            merged = merged[-self._max_items :]
+        self._store.set_memory_items(self.session_id, merged)
 
     async def pop_item(self) -> TResponseInputItem | None:
         return self._store.pop_memory_item(self.session_id)

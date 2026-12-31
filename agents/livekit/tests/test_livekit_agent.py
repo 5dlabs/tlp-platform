@@ -55,6 +55,11 @@ def _make_userdata(caller_phone: str = "+14165550199") -> TLPLiveKitUserData:
 
 def test_livekit_domain_tool_parity_with_core() -> None:
     assert registered_domain_tool_names() == set(TOOL_NAMES)
+    restricted_tools = {
+        getattr(getattr(t, "info", None), "name", getattr(t, "name", ""))
+        for t in TriageAgent(allow_crew_handoff=False).tools
+    }
+    assert "handoff_to_crew_update" not in restricted_tools
 
 
 async def test_livekit_handoffs_preserve_chat_ctx_and_lead_intake_flow() -> None:

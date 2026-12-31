@@ -13,14 +13,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 import threading
 import uuid
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from tlp_core.models import AuditEvent, DraftRecord, IntakeEvent, WorkerRecord, utc_now_iso
+from tlp_core.models import (
+    AuditEvent,
+    DraftRecord,
+    ExtendedDraftType,
+    IntakeEvent,
+    WorkerRecord,
+    utc_now_iso,
+)
 from tlp_core.security import normalize_phone_e164
+
+logger = logging.getLogger(__name__)
 
 
 def compute_content_hash(payload: dict[str, Any]) -> str:
@@ -51,6 +61,9 @@ class Store:
                 CREATE TABLE IF NOT EXISTS workers (
                     phone_e164 TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
+                    first_name TEXT NOT NULL DEFAULT '',
+                    last_name TEXT NOT NULL DEFAULT '',
+                    email TEXT NOT NULL DEFAULT '',
                     role TEXT NOT NULL DEFAULT 'crew',
                     active INTEGER NOT NULL DEFAULT 1
                 );
@@ -104,6 +117,14 @@ class Store:
                 END;
                 """
             )
+            existing_cols = {
+                str(row["name"]) for row in self._conn.execute("PRAGMA table_info(workers)").fetchall()
+            }
+            for col in ("first_name", "last_name", "email"):
+                if col not in existing_cols:
+                    self._conn.execute(
+                        f"ALTER TABLE workers ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"
+                    )
 
     def close(self) -> None:
         with self._lock:
@@ -112,25 +133,84 @@ class Store:
     def upsert_worker(
         self,
         phone: str,
-        name: str,
+        name: str = "",
         role: str = "crew",
         active: bool = True,
+        *,
+        first_name: str = "",
+        last_name: str = "",
+        email: str = "",
     ) -> WorkerRecord:
         phone_e164 = normalize_phone_e164(phone)
+        if not phone_e164:
+            raise ValueError("Cannot upsert worker with an empty phone number")
+        clean_first = first_name.strip()
+        clean_last = last_name.strip()
+        display_name = name.strip() or " ".join(p for p in (clean_first, clean_last) if p).strip()
+        if not display_name:
+            raise ValueError("Worker name or first_name/last_name is required")
+        if not clean_first and not clean_last:
+            parts = display_name.split(None, 1)
+            clean_first = parts[0]
+            clean_last = parts[1] if len(parts) > 1 else ""
+        clean_email = email.strip()
         with self._lock:
             with self._conn:
                 self._conn.execute(
                     """
-                    INSERT INTO workers (phone_e164, name, role, active)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO workers (phone_e164, name, first_name, last_name, email, role, active)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(phone_e164) DO UPDATE SET
                         name = excluded.name,
+                        first_name = excluded.first_name,
+                        last_name = excluded.last_name,
+                        email = excluded.email,
                         role = excluded.role,
                         active = excluded.active
                     """,
-                    (phone_e164, name, role, 1 if active else 0),
+                    (phone_e164, display_name, clean_first, clean_last, clean_email, role, 1 if active else 0),
                 )
-        return WorkerRecord(phone_e164=phone_e164, name=name, role=role, active=active)
+        return WorkerRecord(
+            phone_e164=phone_e164,
+            name=display_name,
+            first_name=clean_first,
+            last_name=clean_last,
+            email=clean_email,
+            role=role,
+            active=active,
+        )
+
+    def remove_worker(self, phone: str) -> bool:
+        phone_e164 = normalize_phone_e164(phone)
+        if not phone_e164:
+            return False
+        with self._lock:
+            with self._conn:
+                cursor = self._conn.execute(
+                    "DELETE FROM workers WHERE phone_e164 = ?",
+                    (phone_e164,),
+                )
+                return cursor.rowcount > 0
+
+    def list_workers(self, *, include_inactive: bool = False) -> list[WorkerRecord]:
+        sql = "SELECT phone_e164, name, first_name, last_name, email, role, active FROM workers"
+        if not include_inactive:
+            sql += " WHERE active = 1"
+        sql += " ORDER BY name ASC, phone_e164 ASC"
+        with self._lock:
+            rows = self._conn.execute(sql).fetchall()
+        return [
+            WorkerRecord(
+                phone_e164=row["phone_e164"],
+                name=row["name"],
+                first_name=row["first_name"],
+                last_name=row["last_name"],
+                email=row["email"],
+                role=row["role"],
+                active=bool(row["active"]),
+            )
+            for row in rows
+        ]
 
     def deactivate_worker(self, phone: str) -> bool:
         phone_e164 = normalize_phone_e164(phone)
@@ -150,7 +230,7 @@ class Store:
             return None
         with self._lock:
             row = self._conn.execute(
-                "SELECT phone_e164, name, role, active FROM workers WHERE phone_e164 = ? AND active = 1",
+                "SELECT phone_e164, name, first_name, last_name, email, role, active FROM workers WHERE phone_e164 = ? AND active = 1",
                 (phone_e164,),
             ).fetchone()
         if row is None:
@@ -158,6 +238,9 @@ class Store:
         return WorkerRecord(
             phone_e164=row["phone_e164"],
             name=row["name"],
+            first_name=row["first_name"],
+            last_name=row["last_name"],
+            email=row["email"],
             role=row["role"],
             active=bool(row["active"]),
         )
@@ -206,16 +289,25 @@ class Store:
         return row is not None
 
     def seed_from_file(self, path: str | Path) -> dict[str, int]:
-        """Idempotently seed workers and blocked numbers from a JSON file."""
+        """Idempotently seed workers and blocked numbers from a JSON file (skips cleanly if missing)."""
         seed_path = Path(path)
-        data = json.loads(seed_path.read_text(encoding="utf-8"))
+        if not seed_path.exists():
+            logger.warning("TLP seed file not found at %s; continuing with empty seed.", seed_path)
+            return {"workers": 0, "blocked": 0}
+        try:
+            data = json.loads(seed_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed JSON in seed file {seed_path}: {exc}") from exc
         workers_count = 0
         blocked_count = 0
         with self._lock:
             for item in data.get("workers", []):
                 self.upsert_worker(
                     phone=item["phone"],
-                    name=item["name"],
+                    name=item.get("name", ""),
+                    first_name=item.get("first_name", ""),
+                    last_name=item.get("last_name", ""),
+                    email=item.get("email", ""),
                     role=item.get("role", "crew"),
                     active=bool(item.get("active", True)),
                 )
@@ -261,7 +353,7 @@ class Store:
 
     def create_draft(
         self,
-        draft_type: Literal["quote_request", "crew_update", "office_transfer"],
+        draft_type: ExtendedDraftType,
         payload: dict[str, Any],
         created_by_phone: str,
         *,
@@ -289,7 +381,9 @@ class Store:
                     merged_details = dict(audit_details or {})
                     merged_details.setdefault("state", "pending_office_review")
                     merged_details.setdefault("content_hash", content_hash)
-                    details_json = json.dumps(merged_details, sort_keys=True, separators=(",", ":"))
+                    details_json = json.dumps(
+                        merged_details, sort_keys=True, separators=(",", ":"), default=str
+                    )
                     self._conn.execute(
                         """
                         INSERT INTO audit_log (actor, action, target_id, details_json, created_at)
@@ -337,7 +431,7 @@ class Store:
     ) -> AuditEvent:
         created_at = utc_now_iso()
         safe_details = details or {}
-        details_json = json.dumps(safe_details, sort_keys=True, separators=(",", ":"))
+        details_json = json.dumps(safe_details, sort_keys=True, separators=(",", ":"), default=str)
         with self._lock:
             with self._conn:
                 cursor = self._conn.execute(

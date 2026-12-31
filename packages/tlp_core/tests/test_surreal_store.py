@@ -66,62 +66,104 @@ def test_surreal_store_draft_lifecycle_toctou_and_conflict_revisions() -> None:
         assert d1["state"] == "pending_office_review"
         assert d1["revisions"] == []
 
-        # Dedup collision flags conflict and retains prior revision
+        # Dedup collision updates the existing draft row in place, forces conflict_flagged,
+        # and retains all prior revisions so a stale approved hash fails TOCTOU.
         d2 = store.create_draft(
             "crew_update",
             {"job": "TLP-1042", "hours": 6.5},
             "+14165550199",
             dedup_key="w1:2026-12-30:TLP-1042",
         )
+        assert d2["draft_id"] == d1["draft_id"]
         assert d2["state"] == "conflict_flagged"
         assert len(d2["revisions"]) == 1
         assert d2["revisions"][0]["payload"]["hours"] == 4.0
 
-        # TOCTOU mismatch rejected
+        # Invalid initial_state rejected (prevents bypassing review state machine)
+        with pytest.raises(ValueError, match="Invalid initial_state"):
+            store.create_draft("bill", {"x": 1}, "+14165550199", initial_state="posted")
+
+        # Unauthorized role rejected on privileged transition
+        with pytest.raises(PermissionError, match="not authorized"):
+            store.transition_draft(
+                d2["draft_id"],
+                expected_content_hash=d2["content_hash"],
+                new_state="approved",
+                actor="marco",
+                actor_role="crew",
+            )
+
+        # Stale hash (d1) rejected by TOCTOU mismatch
         with pytest.raises(ValueError, match="TOCTOU"):
             store.transition_draft(
-                d1["draft_id"],
-                expected_content_hash="wrong-hash",
+                d2["draft_id"],
+                expected_content_hash=d1["content_hash"],
                 new_state="approved",
                 actor="david",
+                actor_role="office",
             )
 
-        # Illegal jump (pending_office_review -> posted) rejected
+        # Illegal jump (conflict_flagged -> posted) rejected
         with pytest.raises(ValueError, match="Illegal draft state transition"):
             store.transition_draft(
-                d1["draft_id"],
-                expected_content_hash=d1["content_hash"],
+                d2["draft_id"],
+                expected_content_hash=d2["content_hash"],
                 new_state="posted",
                 actor="david",
+                actor_role="office",
             )
 
-        # Legal lifecycle: pending_office_review -> approved -> posting -> posted
+        # Legal lifecycle on the updated draft: conflict_flagged -> approved -> posting -> posted
         store.transition_draft(
-            d1["draft_id"],
-            expected_content_hash=d1["content_hash"],
+            d2["draft_id"],
+            expected_content_hash=d2["content_hash"],
             new_state="approved",
             actor="david",
+            actor_role="office",
+        )
+        # Third conflicting update reverts even an approved draft back to conflict_flagged
+        d3 = store.create_draft(
+            "crew_update",
+            {"job": "TLP-1042", "hours": 7.0},
+            "+14165550199",
+            dedup_key="w1:2026-12-30:TLP-1042",
+        )
+        assert d3["draft_id"] == d1["draft_id"]
+        assert d3["state"] == "conflict_flagged"
+        assert len(d3["revisions"]) == 2
+        assert d3["revisions"][1]["payload"]["hours"] == 6.5
+
+        store.transition_draft(
+            d3["draft_id"],
+            expected_content_hash=d3["content_hash"],
+            new_state="approved",
+            actor="david",
+            actor_role="office",
         )
         store.transition_draft(
-            d1["draft_id"],
-            expected_content_hash=d1["content_hash"],
+            d3["draft_id"],
+            expected_content_hash=d3["content_hash"],
             new_state="posting",
             actor="worker",
+            actor_role="system_worker",
         )
         final = store.transition_draft(
-            d1["draft_id"],
-            expected_content_hash=d1["content_hash"],
+            d3["draft_id"],
+            expected_content_hash=d3["content_hash"],
             new_state="posted",
             actor="worker",
+            actor_role="system_worker",
         )
         assert final["state"] == "posted"
 
-        # Closed period hold path on d2
+        # Closed period hold path on a fresh draft
+        d_hold = store.create_draft("crew_update", {"job": "TLP-1043", "hours": 2.0}, "+14165550199")
         held = store.transition_draft(
-            d2["draft_id"],
-            expected_content_hash=d2["content_hash"],
+            d_hold["draft_id"],
+            expected_content_hash=d_hold["content_hash"],
             new_state="blocked_closed_period",
             actor="david",
+            actor_role="office",
         )
         assert held["state"] == "blocked_closed_period"
     finally:
@@ -170,18 +212,25 @@ def test_surreal_store_coa_oauth_lock_quota_audit_and_rag() -> None:
         store.close()
 
 
-def test_surreal_store_surrealkv_persists_across_reopen(tmp_path: Path) -> None:
-    kv_url = f"surrealkv://{tmp_path / 'tlp.kv'}"
+def test_surreal_store_surrealkv_persists_across_reopen(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    kv_url = "surrealkv://./tlp.kv"
     s1 = SurrealStore(kv_url)
-    s1.upsert_worker("+14165550199", "Marco", role="mason")
+    s1.upsert_worker("+14165550199", first_name="Marco", last_name="Rossi", email="marco@tlp.ca", role="mason")
     s1.add_memory_items("sess_1", [{"role": "user", "content": "Hello"}])
+    # Missing seed file logs warning and does not raise
+    assert s1.seed_from_file(tmp_path / "missing.json") == {"workers": 0, "blocked": 0}
     s1.close()
 
     s2 = SurrealStore(kv_url)
     try:
         worker = s2.get_active_worker("+14165550199")
         assert worker is not None
-        assert worker.name == "Marco"
+        assert worker.name == "Marco Rossi"
+        assert worker.first_name == "Marco"
+        assert worker.last_name == "Rossi"
+        assert worker.email == "marco@tlp.ca"
+        assert len(s2.list_workers()) == 1
         assert s2.get_memory_items("sess_1") == [{"role": "user", "content": "Hello"}]
         assert s2.pop_memory_item("sess_1") == {"role": "user", "content": "Hello"}
         assert s2.get_memory_items("sess_1") == []

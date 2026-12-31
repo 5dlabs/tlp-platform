@@ -196,6 +196,20 @@ def test_twilio_sms_security_validation_blocklist_and_repeated_keys() -> None:
     assert parsed_draft.payload["job_reference"] == "TLP-1042"
     assert parsed_draft.payload["hours_reported"] == 5.5
 
+    # Scoped admin slash commands execute deterministically without hitting crew parser
+    admin_store = Store(":memory:")
+    admin_cfg = _make_settings(admin_phones="+14165550100")
+    admin_client = TestClient(create_app(settings=admin_cfg, store=admin_store))
+    cmd_params = {
+        "From": "+14165550100",
+        "Body": "/user add +14165550177 Elena Vance elena@tlp.ca crew",
+        "MessageSid": "SM_ADMIN_1",
+    }
+    cmd_sig = compute_twilio_signature(url, cmd_params, admin_cfg.twilio_auth_token)
+    assert admin_client.post("/webhooks/twilio/sms", content=urlencode(cmd_params), headers={"X-Twilio-Signature": cmd_sig}).status_code == 200
+    added_worker = admin_store.get_active_worker("+14165550177")
+    assert added_worker is not None and added_worker.email == "elena@tlp.ca"
+
 
 def test_openai_sip_webhook_typed_event_retry_after_error_blocklist_and_crew_line() -> None:
     cfg = _make_settings()
@@ -293,3 +307,23 @@ def test_openai_sip_webhook_typed_event_retry_after_error_blocklist_and_crew_lin
     r404 = stale_client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers)
     assert r404.status_code == 200
     assert r404.json()["status"] == "stale_call_ignored"
+
+    # Non-allowlisted caller on crew line when reject_call raises upstream 5xx propagates cleanly
+    class _FailingRejectCallsAPI(_FakeCallsAPI):
+        async def reject(self, call_id: str, *, status_code: int = 603) -> None:
+            del call_id, status_code
+            raise RuntimeError("reject upstream 500")
+
+    fail_reject_client = _FakeOpenAIClient(
+        event=_make_sip_event(
+            call_id="rtc_reject_500",
+            from_uri="<sip:+14165550666@pstn.twilio.com>",
+        )
+    )
+    fail_reject_client.calls_api = _FailingRejectCallsAPI()
+    fail_reject_client.realtime = _FakeRealtimeNamespace(fail_reject_client.calls_api)
+    fr_test_client = TestClient(
+        create_app(settings=cfg, store=store, openai_client=fail_reject_client),  # type: ignore[arg-type]
+        raise_server_exceptions=False,
+    )
+    assert fr_test_client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers).status_code == 500

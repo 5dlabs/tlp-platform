@@ -11,12 +11,15 @@ Invariants:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from tlp_core.adapters import CalendarAdapter, JobberAdapter, StubCalendarAdapter, StubJobberAdapter
 from tlp_core.models import CallTransferRequest, CrewUpdateDraft, QuoteRequestDraft
 from tlp_core.security import normalize_phone_e164
 from tlp_core.store import Store
+
+if TYPE_CHECKING:
+    from tlp_core.surreal_store import SurrealStore
 
 TOOL_NAMES: tuple[str, ...] = (
     "create_quote_request",
@@ -27,9 +30,13 @@ TOOL_NAMES: tuple[str, ...] = (
 )
 
 
+def _draft_attr(record: Any, key: str) -> Any:
+    return record[key] if isinstance(record, dict) else getattr(record, key)
+
+
 @dataclass
 class TLPToolContext:
-    store: Store
+    store: Store | SurrealStore
     jobber: JobberAdapter = field(default_factory=StubJobberAdapter)
     calendar: CalendarAdapter = field(default_factory=StubCalendarAdapter)
     office_transfer_target: str = "tel:+10000000000"
@@ -62,8 +69,8 @@ def create_quote_request(
     )
     return {
         "ok": True,
-        "draft_id": record.draft_id,
-        "state": record.state,
+        "draft_id": _draft_attr(record, "draft_id"),
+        "state": _draft_attr(record, "state"),
         "message": "Quote request saved for office review.",
     }
 
@@ -182,8 +189,8 @@ def log_crew_update_draft(
     )
     return {
         "ok": True,
-        "draft_id": record.draft_id,
-        "state": record.state,
+        "draft_id": _draft_attr(record, "draft_id"),
+        "state": _draft_attr(record, "state"),
         "worker_name": worker.name,
         "message": "Crew update saved as a draft for office review. Nothing was posted to accounting.",
     }
@@ -215,7 +222,7 @@ def request_office_transfer(
     )
     return {
         "ok": True,
-        "transfer_id": record.draft_id,
+        "transfer_id": _draft_attr(record, "draft_id"),
         "target_uri": ctx.office_transfer_target,
         "message": "Transfer summary logged for Barbara or Christine.",
     }

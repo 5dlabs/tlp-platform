@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from typing import Any, Literal
 
@@ -20,10 +21,12 @@ from agents.mcp import MCPServer
 from tlp_core.models import (
     AnnotatedPhotoDraft,
     CustomerEmailDraft,
+    IntakeEvent,
     ReceiptExpenseDraft,
     SmsParsedCrewUpdate,
 )
-from tlp_core.tools import TLPToolContext
+from tlp_core.security import normalize_phone_e164
+from tlp_core.tools import TLPToolContext, _draft_attr
 from tlp_openai_sip.guardrails import (
     draft_only_tool_input_guardrail,
     prompt_injection_input_guardrail,
@@ -133,9 +136,19 @@ def build_sms_parser_agent(ctx: TLPToolContext) -> Agent[Any]:
     )
 
 
-def build_receipt_ocr_agent(ctx: TLPToolContext) -> Agent[Any]:
-    """Vision-capable structured agent extracting supplier receipt photos into expense drafts."""
-    seen_hashes: set[str] = set()
+def build_receipt_ocr_agent(
+    ctx: TLPToolContext,
+    *,
+    trusted_worker_phone: str = "",
+    media_sha256: str = "",
+) -> Agent[Any]:
+    """Vision-capable structured agent extracting supplier receipt photos into expense drafts.
+
+    ``trusted_worker_phone`` and ``media_sha256`` are bound server-side (never LLM arguments)
+    so workers cannot spoof identity and duplicate receipts are deduplicated durably in the store.
+    """
+    bound_phone = normalize_phone_e164(trusted_worker_phone)
+    bound_digest = media_sha256.strip().lower()
 
     @tool(
         name_override="save_receipt_expense_draft",
@@ -146,16 +159,29 @@ def build_receipt_ocr_agent(ctx: TLPToolContext) -> Agent[Any]:
         vendor: str,
         expense_date: str,
         total_amount: float,
-        image_sha256: str,
         hst_amount: float | None = None,
         category: str = "materials",
         job_reference: str | None = None,
-        worker_phone: str = "unknown",
     ) -> dict[str, Any]:
-        """Save a parsed supplier receipt photo as a pending_office_review draft (deduped by image SHA-256)."""
-        digest = image_sha256.strip().lower()
-        if digest in seen_hashes:
-            return {"ok": False, "error": "duplicate_receipt", "image_sha256": digest}
+        """Save a parsed supplier receipt photo as a pending_office_review draft (deduped by server SHA-256)."""
+        worker = ctx.store.get_active_worker(bound_phone) if bound_phone else None
+        if worker is None:
+            ctx.store.append_audit(
+                actor=bound_phone or "unknown",
+                action="tool.save_receipt_expense_draft.denied",
+                target_id=bound_digest or None,
+                details={"reason": "phone_not_allowlisted"},
+            )
+            return {
+                "ok": False,
+                "error": "unauthorized_worker",
+                "message": "This phone number is not authorized to submit receipt expenses.",
+            }
+        if not bound_digest:
+            return {"ok": False, "error": "missing_media_sha256"}
+        if ctx.store.has_intake_event("receipt_sha256", bound_digest):
+            return {"ok": False, "error": "duplicate_receipt", "image_sha256": bound_digest}
+
         draft_data = ReceiptExpenseDraft(
             vendor=vendor,
             expense_date=expense_date,
@@ -163,17 +189,28 @@ def build_receipt_ocr_agent(ctx: TLPToolContext) -> Agent[Any]:
             hst_amount=hst_amount,
             category=category,
             job_reference=job_reference,
-            image_sha256=digest,
+            image_sha256=bound_digest,
         )
-        seen_hashes.add(digest)
         record = ctx.store.create_draft(
-            draft_type="crew_update",
-            payload={"kind": "receipt_expense", **draft_data.model_dump()},
-            created_by_phone=worker_phone,
-            audit_actor=worker_phone,
+            draft_type="receipt_expense",
+            payload=draft_data.model_dump(),
+            created_by_phone=worker.phone_e164,
+            audit_actor=worker.phone_e164,
             audit_action="tool.save_receipt_expense_draft",
         )
-        return {"ok": True, "draft_id": record.draft_id, "state": record.state}
+        ctx.store.record_intake_event(
+            IntakeEvent(
+                source="receipt_sha256",
+                external_id=bound_digest,
+                caller_phone=worker.phone_e164,
+                payload={"draft_id": _draft_attr(record, "draft_id")},
+            )
+        )
+        return {
+            "ok": True,
+            "draft_id": _draft_attr(record, "draft_id"),
+            "state": _draft_attr(record, "state"),
+        }
 
     return Agent(
         name="ReceiptOcrAgent",
@@ -189,22 +226,28 @@ def build_receipt_ocr_agent(ctx: TLPToolContext) -> Agent[Any]:
     )
 
 
-def build_photo_annotation_agent(ctx: TLPToolContext) -> Agent[Any]:
-    """Multimodal agent annotating crew site photos using ImageGenerationTool."""
-
-    @tool(
-        name_override="save_annotated_photo_draft",
-        tool_input_guardrails=[draft_only_tool_input_guardrail],
-        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
-    )
-    def save_annotated_photo_draft(
-        original_ref: str,
-        instruction: str,
-        annotated_ref: str,
-        job_reference: str | None = None,
-        worker_phone: str = "unknown",
-    ) -> dict[str, Any]:
-        """Save an annotated field photo draft linked to its original photo reference."""
+def extract_and_save_annotated_photos(
+    ctx: TLPToolContext,
+    run_result: Any,
+    *,
+    original_ref: str,
+    instruction: str,
+    trusted_worker_phone: str,
+    job_reference: str | None = None,
+) -> list[dict[str, Any]]:
+    """Persist ``image_generation_call.result`` items server-side as ``annotated_photo`` drafts."""
+    bound_phone = normalize_phone_e164(trusted_worker_phone)
+    saved: list[dict[str, Any]] = []
+    for item in getattr(run_result, "new_items", []) or []:
+        raw = getattr(item, "raw_item", None)
+        item_type = getattr(raw, "type", None) or (raw.get("type") if isinstance(raw, dict) else None)
+        if item_type != "image_generation_call":
+            continue
+        b64_result = getattr(raw, "result", None) if not isinstance(raw, dict) else raw.get("result")
+        if not isinstance(b64_result, str) or not b64_result:
+            continue
+        digest = hashlib.sha256(b64_result.encode("utf-8")).hexdigest()[:16]
+        annotated_ref = f"inline_image_sha256:{digest}"
         draft_data = AnnotatedPhotoDraft(
             original_ref=original_ref,
             instruction=instruction,
@@ -212,23 +255,30 @@ def build_photo_annotation_agent(ctx: TLPToolContext) -> Agent[Any]:
             job_reference=job_reference,
         )
         record = ctx.store.create_draft(
-            draft_type="crew_update",
-            payload={"kind": "annotated_photo", **draft_data.model_dump()},
-            created_by_phone=worker_phone,
-            audit_actor=worker_phone,
+            draft_type="annotated_photo",
+            payload={**draft_data.model_dump(), "result_sha256": digest, "result_bytes_len": len(b64_result)},
+            created_by_phone=bound_phone or "unknown",
+            audit_actor=bound_phone or "unknown",
             audit_action="tool.save_annotated_photo_draft",
         )
-        return {"ok": True, "draft_id": record.draft_id, "state": record.state}
+        saved.append({"draft_id": _draft_attr(record, "draft_id"), "annotated_ref": annotated_ref})
+    return saved
 
+
+def build_photo_annotation_agent(ctx: TLPToolContext) -> Agent[Any]:
+    """Multimodal agent annotating crew site photos using ImageGenerationTool.
+
+    Server code persists generated image bytes via ``extract_and_save_annotated_photos``.
+    """
+    del ctx
     return Agent(
         name="PhotoAnnotationAgent",
         instructions=(
             "Annotate masonry site photos strictly according to the crew member's instructions "
-            "using ImageGenerationTool, then store both original and annotated references as a draft."
+            "using ImageGenerationTool. Describe the annotations made concisely."
         ),
         tools=[
             ImageGenerationTool(tool_config={"type": "image_generation", "quality": "medium"}),
-            save_annotated_photo_draft,
         ],
         input_guardrails=[prompt_injection_input_guardrail],
         output_guardrails=[sensitive_leak_guardrail],
@@ -238,6 +288,7 @@ def build_photo_annotation_agent(ctx: TLPToolContext) -> Agent[Any]:
 def build_office_assistant_agent(
     ctx: TLPToolContext,
     *,
+    trusted_actor_phone: str = "office",
     vector_store_ids: list[str] | None = None,
     enable_web_search: bool = True,
     enable_code_interpreter: bool = True,
@@ -245,6 +296,7 @@ def build_office_assistant_agent(
     mcp_servers: list[MCPServer] | None = None,
 ) -> Agent[Any]:
     """Office assistant for David/Barbara combining hosted tools, optional VM ComputerTool, MCP, and approvals."""
+    bound_actor = normalize_phone_e164(trusted_actor_phone) or trusted_actor_phone.strip() or "office"
 
     @tool(
         name_override="propose_customer_email_draft",
@@ -257,7 +309,6 @@ def build_office_assistant_agent(
         template_type: str,
         subject: str,
         body_summary: str,
-        actor_phone: str = "office",
     ) -> dict[str, Any]:
         """Propose a customer email draft (requires human approval; never sends email directly)."""
         draft_data = CustomerEmailDraft(
@@ -267,13 +318,17 @@ def build_office_assistant_agent(
             body_summary=body_summary,
         )
         record = ctx.store.create_draft(
-            draft_type="quote_request",
-            payload={"kind": "customer_email", **draft_data.model_dump()},
-            created_by_phone=actor_phone,
-            audit_actor=actor_phone,
+            draft_type="customer_email",
+            payload=draft_data.model_dump(),
+            created_by_phone=bound_actor,
+            audit_actor=bound_actor,
             audit_action="tool.propose_customer_email_draft",
         )
-        return {"ok": True, "draft_id": record.draft_id, "state": record.state}
+        return {
+            "ok": True,
+            "draft_id": _draft_attr(record, "draft_id"),
+            "state": _draft_attr(record, "state"),
+        }
 
     tools: list[Any] = [propose_customer_email_draft]
     if vector_store_ids:
@@ -309,5 +364,6 @@ __all__ = [
     "build_photo_annotation_agent",
     "build_receipt_ocr_agent",
     "build_sms_parser_agent",
+    "extract_and_save_annotated_photos",
     "extract_sms_crew_update",
 ]

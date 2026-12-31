@@ -9,7 +9,7 @@ from tlp_openai_sip.agent import (
     build_accept_payload,
     build_agents,
     caller_phone_from_sip_headers,
-    create_outbound_call,
+    create_webrtc_call,
     hangup_call,
     observe_call,
     phone_from_sip_uri,
@@ -37,6 +37,7 @@ from tlp_openai_sip.multimodal import (
     build_photo_annotation_agent,
     build_receipt_ocr_agent,
     build_sms_parser_agent,
+    extract_and_save_annotated_photos,
     extract_sms_crew_update,
 )
 from tlp_openai_sip.tracing import TLPAuditTracingProcessor
@@ -59,8 +60,9 @@ __all__ = [
     "build_sms_parser_agent",
     "build_tlp_mcp_server",
     "caller_phone_from_sip_headers",
-    "create_outbound_call",
+    "create_webrtc_call",
     "draft_only_tool_input_guardrail",
+    "extract_and_save_annotated_photos",
     "extract_sms_crew_update",
     "hangup_call",
     "make_approval_policy",

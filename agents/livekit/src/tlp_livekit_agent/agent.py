@@ -143,7 +143,12 @@ async def _run_office_transfer(
 class TriageAgent(Agent):
     """Entry agent greeting callers and routing to lead intake or crew updates."""
 
-    def __init__(self, *, chat_ctx: NotGivenOr[llm.ChatContext | None] = NOT_GIVEN) -> None:
+    def __init__(
+        self,
+        *,
+        chat_ctx: NotGivenOr[llm.ChatContext | None] = NOT_GIVEN,
+        allow_crew_handoff: bool = True,
+    ) -> None:
         super().__init__(
             instructions=(
                 "You answer phone calls and web/mobile video sessions for Three Little Pigs Masonry. "
@@ -160,6 +165,13 @@ class TriageAgent(Agent):
             ),
             chat_ctx=chat_ctx,
         )
+        if not allow_crew_handoff:
+            self._tools = [
+                t
+                for t in self._tools
+                if getattr(getattr(t, "info", None), "name", getattr(t, "name", ""))
+                != "handoff_to_crew_update"
+            ]
 
     @function_tool
     async def lookup_job_status(self, context: TLPRunContext, job_reference: str) -> dict[str, Any]:
@@ -422,8 +434,13 @@ def create_server(tool_ctx: TLPToolContext | None = None) -> AgentServer:
             active_tool_ctx = tool_ctx
 
         participant = await ctx.wait_for_participant()
-        raw_phone = (participant.attributes or {}).get("sip.phoneNumber", "")
+        attrs = participant.attributes or {}
+        raw_phone = attrs.get("sip.phoneNumber", "")
         caller_phone = normalize_phone_e164(raw_phone)
+        dialed_phone = normalize_phone_e164(attrs.get("sip.trunkPhoneNumber", ""))
+        crew_number = normalize_phone_e164(os.getenv("TLP_CREW_PHONE_NUMBER", ""))
+        is_crew_line = bool(crew_number and dialed_phone == crew_number)
+        active_worker = active_tool_ctx.store.get_active_worker(caller_phone)
 
         if active_tool_ctx.store.is_blocked(caller_phone):
             active_tool_ctx.store.append_audit(
@@ -432,7 +449,17 @@ def create_server(tool_ctx: TLPToolContext | None = None) -> AgentServer:
                 target_id=ctx.room.name,
                 details={},
             )
-            ctx.shutdown(reason="blocked")
+            await ctx.delete_room()
+            return
+
+        if is_crew_line and active_worker is None:
+            active_tool_ctx.store.append_audit(
+                actor=caller_phone or "unknown",
+                action="livekit.call.rejected_crew_line",
+                target_id=ctx.room.name,
+                details={"dialed_phone": dialed_phone},
+            )
+            await ctx.delete_room()
             return
 
         userdata = TLPLiveKitUserData(
@@ -461,8 +488,13 @@ def create_server(tool_ctx: TLPToolContext | None = None) -> AgentServer:
         if avatar is not None:
             await avatar.start(session, room=ctx.room)
 
+        initial_agent: Agent = (
+            CrewUpdateAgent()
+            if (is_crew_line and active_worker is not None)
+            else TriageAgent(allow_crew_handoff=active_worker is not None)
+        )
         await session.start(
-            agent=TriageAgent(),
+            agent=initial_agent,
             room=ctx.room,
             record=build_recording_options(),
             room_options=room_io.RoomOptions(

@@ -14,6 +14,8 @@ Invariants:
 
 from __future__ import annotations
 
+import json
+import logging
 import math
 import threading
 import time
@@ -38,6 +40,14 @@ from tlp_core.security import normalize_phone_e164
 from tlp_core.store import compute_content_hash
 
 UNMAPPED_COA_CATEGORY = "Uncategorized / Unmapped QBO Account"
+logger = logging.getLogger(__name__)
+
+ALLOWED_INITIAL_DRAFT_STATES = frozenset({"draft", "pending_office_review"})
+PRIVILEGED_TRANSITION_ROLES: dict[str, frozenset[str]] = {
+    "approved": frozenset({"office", "admin"}),
+    "posting": frozenset({"system_worker", "office", "admin"}),
+    "posted": frozenset({"system_worker", "office", "admin"}),
+}
 
 ALLOWED_DRAFT_TRANSITIONS: dict[str, frozenset[str]] = {
     "draft": frozenset({"pending_office_review", "conflict_flagged", "approved", "blocked_closed_period"}),
@@ -176,18 +186,68 @@ class SurrealStore:
     def upsert_worker(
         self,
         phone: str,
-        name: str,
+        name: str = "",
         role: str = "crew",
         active: bool = True,
+        *,
+        first_name: str = "",
+        last_name: str = "",
+        email: str = "",
     ) -> WorkerRecord:
         phone_e164 = normalize_phone_e164(phone)
-        record = WorkerRecord(phone_e164=phone_e164, name=name, role=role, active=active)
+        if not phone_e164:
+            raise ValueError("Cannot upsert worker with an empty phone number")
+        clean_first = first_name.strip()
+        clean_last = last_name.strip()
+        display_name = name.strip() or " ".join(p for p in (clean_first, clean_last) if p).strip()
+        if not display_name:
+            raise ValueError("Worker name or first_name/last_name is required")
+        if not clean_first and not clean_last:
+            parts = display_name.split(None, 1)
+            clean_first = parts[0]
+            clean_last = parts[1] if len(parts) > 1 else ""
+        record = WorkerRecord(
+            phone_e164=phone_e164,
+            name=display_name,
+            first_name=clean_first,
+            last_name=clean_last,
+            email=email.strip(),
+            role=role,
+            active=active,
+        )
         with self._lock:
             self._db.query(
                 'UPSERT type::record("workers", $k) CONTENT $doc;',
                 {"k": phone_e164, "doc": record.model_dump()},
             ).execute()
         return record
+
+    def remove_worker(self, phone: str) -> bool:
+        phone_e164 = normalize_phone_e164(phone)
+        if not phone_e164:
+            return False
+        with self._lock:
+            res = self._db.query(
+                'SELECT phone_e164 FROM type::record("workers", $k);',
+                {"k": phone_e164},
+            ).execute()
+            if not _first_rows(res):
+                return False
+            self._db.query(
+                'DELETE type::record("workers", $k);',
+                {"k": phone_e164},
+            ).execute()
+            return True
+
+    def list_workers(self, *, include_inactive: bool = False) -> list[WorkerRecord]:
+        query = (
+            "SELECT * FROM workers ORDER BY name ASC;"
+            if include_inactive
+            else "SELECT * FROM workers WHERE active = true ORDER BY name ASC;"
+        )
+        with self._lock:
+            res = self._db.query(query).execute()
+        return [WorkerRecord.model_validate(_strip_id(r)) for r in _first_rows(res)]
 
     def deactivate_worker(self, phone: str) -> bool:
         phone_e164 = normalize_phone_e164(phone)
@@ -260,6 +320,39 @@ class SurrealStore:
             ).execute()
         return bool(_first_rows(res))
 
+    def seed_from_file(self, path: str | Path) -> dict[str, int]:
+        """Idempotently seed workers and blocked numbers from a JSON file (skips cleanly if missing)."""
+        seed_path = Path(path)
+        if not seed_path.exists():
+            logger.warning("TLP seed file not found at %s; continuing with empty seed.", seed_path)
+            return {"workers": 0, "blocked": 0}
+        try:
+            data = json.loads(seed_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed JSON in seed file {seed_path}: {exc}") from exc
+        workers_count = 0
+        blocked_count = 0
+        with self._lock:
+            for item in data.get("workers", []):
+                self.upsert_worker(
+                    phone=item["phone"],
+                    name=item.get("name", ""),
+                    first_name=item.get("first_name", ""),
+                    last_name=item.get("last_name", ""),
+                    email=item.get("email", ""),
+                    role=item.get("role", "crew"),
+                    active=bool(item.get("active", True)),
+                )
+                workers_count += 1
+            for item in data.get("blocked", []):
+                self.block_number(
+                    phone=item["phone"],
+                    reason=item.get("reason", ""),
+                    blocked_by=item.get("blocked_by", "seed"),
+                )
+                blocked_count += 1
+        return {"workers": workers_count, "blocked": blocked_count}
+
     # --- intake_events ---
 
     def has_intake_event(self, source: str, external_id: str) -> bool:
@@ -307,60 +400,88 @@ class SurrealStore:
         initial_state: DraftState = "pending_office_review",
         audit_actor: str | None = None,
         audit_action: str | None = None,
+        audit_details: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        draft_id = f"drf_{uuid.uuid4().hex[:12]}"
+        if initial_state not in ALLOWED_INITIAL_DRAFT_STATES:
+            raise ValueError(
+                f"Invalid initial_state={initial_state!r}; allowed: {sorted(ALLOWED_INITIAL_DRAFT_STATES)}"
+            )
         content_hash = compute_content_hash(payload)
-        created_at = utc_now_iso()
+        now = utc_now_iso()
         normalized_phone = normalize_phone_e164(created_by_phone)
+        audit_id = f"aud_{uuid.uuid4().hex[:12]}"
+        safe_actor = audit_actor or normalized_phone or "system"
+        safe_action = audit_action or f"draft.created.{draft_type}"
 
         with self._lock:
-            revisions: list[dict[str, Any]] = []
-            state: DraftState = initial_state
+            existing: dict[str, Any] | None = None
             if dedup_key:
                 existing_res = self._db.query(
-                    "SELECT * FROM drafts WHERE dedup_key = $dk LIMIT 1;",
+                    "SELECT * FROM drafts WHERE dedup_key = $dk ORDER BY updated_at DESC LIMIT 1;",
                     {"dk": dedup_key},
                 ).execute()
                 existing_rows = _first_rows(existing_res)
                 if existing_rows:
-                    prior = existing_rows[0]
-                    revisions = list(prior.get("revisions") or [])
-                    revisions.append(
-                        {
-                            "payload": prior["payload"],
-                            "content_hash": prior["content_hash"],
-                            "recorded_at": prior["created_at"],
-                        }
-                    )
-                    state = "conflict_flagged"
+                    existing = _strip_id(existing_rows[0])
 
-            doc: dict[str, Any] = {
-                "draft_id": draft_id,
-                "draft_type": draft_type,
-                "state": state,
-                "dedup_key": dedup_key,
-                "content_hash": content_hash,
-                "payload": payload,
-                "revisions": revisions,
-                "created_by_phone": normalized_phone,
-                "created_at": created_at,
-                "updated_at": created_at,
-            }
-            self._db.query(
-                'CREATE type::record("drafts", $k) CONTENT $doc;',
-                {"k": draft_id, "doc": doc},
-            ).execute()
-            self.append_audit(
-                actor=audit_actor or normalized_phone or "system",
-                action=audit_action or f"draft.created.{draft_type}",
-                target_id=draft_id,
-                details={
+            if existing is not None:
+                draft_id = str(existing["draft_id"])
+                revisions = list(existing.get("revisions") or [])
+                revisions.append(
+                    {
+                        "payload": existing["payload"],
+                        "content_hash": existing["content_hash"],
+                        "recorded_at": existing.get("updated_at") or existing["created_at"],
+                    }
+                )
+                state: DraftState = "conflict_flagged"
+                doc: dict[str, Any] = {
+                    **existing,
+                    "state": state,
+                    "content_hash": content_hash,
+                    "payload": payload,
+                    "revisions": revisions,
+                    "updated_at": now,
+                }
+                write_stmt = 'UPSERT type::record("drafts", $k) CONTENT $doc;'
+            else:
+                draft_id = f"drf_{uuid.uuid4().hex[:12]}"
+                state = initial_state
+                doc = {
+                    "draft_id": draft_id,
+                    "draft_type": draft_type,
+                    "state": state,
+                    "dedup_key": dedup_key,
+                    "content_hash": content_hash,
+                    "payload": payload,
+                    "revisions": [],
+                    "created_by_phone": normalized_phone,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+                write_stmt = 'CREATE type::record("drafts", $k) CONTENT $doc;'
+
+            merged_details = dict(audit_details or {})
+            merged_details.update(
+                {
                     "state": state,
                     "content_hash": content_hash,
                     "dedup_key": dedup_key,
                     "conflict": state == "conflict_flagged",
-                },
+                }
             )
+            audit_doc = {
+                "audit_id": audit_id,
+                "actor": safe_actor,
+                "action": safe_action,
+                "target_id": draft_id,
+                "details": json.loads(json.dumps(merged_details, default=str)),
+                "created_at": now,
+            }
+            self._db.query(
+                f"BEGIN TRANSACTION; {write_stmt} CREATE type::record(\"audit_log\", $ak) CONTENT $adoc; COMMIT TRANSACTION;",
+                {"k": draft_id, "doc": doc, "ak": audit_id, "adoc": audit_doc},
+            ).execute()
         return doc
 
     def get_draft(self, draft_id: str) -> dict[str, Any] | None:
@@ -395,9 +516,15 @@ class SurrealStore:
         expected_content_hash: str,
         new_state: DraftState,
         actor: str,
+        actor_role: str = "office",
         reason: str = "",
     ) -> dict[str, Any]:
-        """Advance a draft's state while enforcing anti-TOCTOU hash match and legal transitions."""
+        """Advance a draft's state while enforcing role authorization, anti-TOCTOU hash match, and legal transitions."""
+        required_roles = PRIVILEGED_TRANSITION_ROLES.get(new_state)
+        if required_roles is not None and actor_role not in required_roles:
+            raise PermissionError(
+                f"Role {actor_role!r} is not authorized to transition draft to {new_state!r}"
+            )
         with self._lock:
             current = self.get_draft(draft_id)
             if current is None:
@@ -425,6 +552,7 @@ class SurrealStore:
                 details={
                     "from": cur_state,
                     "to": new_state,
+                    "actor_role": actor_role,
                     "content_hash": expected_content_hash,
                     "reason": reason,
                 },
@@ -587,7 +715,7 @@ class SurrealStore:
             "actor": actor,
             "action": action,
             "target_id": target_id,
-            "details": details or {},
+            "details": json.loads(json.dumps(details or {}, default=str)),
             "created_at": utc_now_iso(),
         }
         with self._lock:
@@ -619,14 +747,18 @@ class SurrealStore:
             return items[-limit:] if limit > 0 else []
         return items
 
+    def set_memory_items(self, session_id: str, items: list[Any]) -> None:
+        with self._lock:
+            self._db.query(
+                'UPSERT type::record("agent_memory", $k) CONTENT { session_id: $k, items: $items, updated_at: $ts };',
+                {"k": session_id, "items": list(items), "ts": utc_now_iso()},
+            ).execute()
+
     def add_memory_items(self, session_id: str, items: list[Any]) -> None:
         with self._lock:
             existing = self.get_memory_items(session_id)
             merged = existing + list(items)
-            self._db.query(
-                'UPSERT type::record("agent_memory", $k) CONTENT { session_id: $k, items: $items, updated_at: $ts };',
-                {"k": session_id, "items": merged, "ts": utc_now_iso()},
-            ).execute()
+            self.set_memory_items(session_id, merged)
 
     def pop_memory_item(self, session_id: str) -> Any | None:
         with self._lock:

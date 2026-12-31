@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from openai import AsyncOpenAI, InvalidWebhookSignatureError
 from pydantic import ValidationError
 
+from tlp_core.admin_commands import handle_admin_slash_command
 from tlp_core.models import IntakeEvent, SmsParsedCrewUpdate
 from tlp_core.security import (
     MAX_WEBHOOK_BYTES,
@@ -18,6 +19,7 @@ from tlp_core.security import (
     verify_twilio_signature,
 )
 from tlp_core.store import Store
+from tlp_core.surreal_store import SurrealStore
 from tlp_core.tools import TLPToolContext, log_crew_update_draft
 from tlp_openai_sip.agent import (
     CallRegistry,
@@ -84,16 +86,27 @@ def _first_param(pairs: list[tuple[str, str]], key: str) -> str:
 def create_app(
     *,
     settings: WebhookSettings | None = None,
-    store: Store | None = None,
+    store: Store | SurrealStore | None = None,
     openai_client: AsyncOpenAI | None = None,
     call_registry: CallRegistry | None = None,
     observer: ObserverFn | None = None,
     sms_parser: SmsParserFn | None = None,
 ) -> FastAPI:
     cfg = settings or WebhookSettings.from_env()
-    active_store = store or Store(cfg.db_path)
+    if store is not None:
+        active_store: Store | SurrealStore = store
+    elif cfg.surreal_url:
+        active_store = SurrealStore(cfg.surreal_url)
+    else:
+        active_store = Store(cfg.db_path)
     if cfg.seed_file:
         active_store.seed_from_file(cfg.seed_file)
+
+    admin_phones = {
+        normalize_phone_e164(p)
+        for p in cfg.admin_phones.split(",")
+        if normalize_phone_e164(p)
+    }
 
     tool_ctx = TLPToolContext(
         store=active_store,
@@ -191,19 +204,38 @@ def create_app(
             )
             return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
 
-        _, is_dup = active_store.record_intake_event(
-            IntakeEvent(
-                source="twilio_sms",
-                external_id=message_sid,
-                caller_phone=from_phone,
-                payload={"Body": body_text, "From": from_phone, "MessageSid": message_sid},
-            )
-        )
-        if is_dup:
+        if active_store.has_intake_event("twilio_sms", message_sid):
             return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
+
+        # Deterministic role-scoped admin slash commands never pass through an LLM.
+        if body_text.startswith("/"):
+            cmd_result = handle_admin_slash_command(
+                active_store,
+                from_phone,
+                body_text,
+                admin_phones=admin_phones,
+            )
+            if cmd_result.get("handled"):
+                active_store.record_intake_event(
+                    IntakeEvent(
+                        source="twilio_sms",
+                        external_id=message_sid,
+                        caller_phone=from_phone,
+                        payload={"Body": body_text, "From": from_phone, "MessageSid": message_sid, "admin_cmd": True},
+                    )
+                )
+                return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
 
         worker = active_store.get_active_worker(from_phone)
         if worker is None:
+            active_store.record_intake_event(
+                IntakeEvent(
+                    source="twilio_sms",
+                    external_id=message_sid,
+                    caller_phone=from_phone,
+                    payload={"Body": body_text, "From": from_phone, "MessageSid": message_sid},
+                )
+            )
             active_store.append_audit(
                 actor=from_phone or "unknown",
                 action="webhook.twilio_sms.ignored_unknown_number",
@@ -215,11 +247,19 @@ def create_app(
         if body_text:
             try:
                 parsed = active_sms_parser(body_text)
+                if len(parsed.summary.strip()) < 3:
+                    raise ValidationError.from_exception_data(
+                        "SmsParsedCrewUpdate",
+                        [{"type": "string_too_short", "loc": ("summary",), "input": parsed.summary, "ctx": {"min_length": 3}}],
+                    )
+                summary_text = parsed.summary[:1000]
+                if parsed.needs_clarification and "[needs_clarification]" not in summary_text:
+                    summary_text = f"{summary_text} [needs_clarification]"
                 log_crew_update_draft(
                     tool_ctx,
                     worker_phone=from_phone,
                     job_reference=parsed.job_reference,
-                    summary=parsed.summary[:1000],
+                    summary=summary_text[:1000],
                     hours_reported=parsed.hours_reported,
                     materials_note=parsed.materials_note,
                 )
@@ -230,6 +270,23 @@ def create_app(
                     target_id=message_sid,
                     details={"error": str(exc.error_count())},
                 )
+            except Exception as exc:
+                active_store.append_audit(
+                    actor=from_phone,
+                    action="webhook.twilio_sms.processing_failed",
+                    target_id=message_sid,
+                    details={"error": type(exc).__name__},
+                )
+                return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
+
+        active_store.record_intake_event(
+            IntakeEvent(
+                source="twilio_sms",
+                external_id=message_sid,
+                caller_phone=from_phone,
+                payload={"Body": body_text, "From": from_phone, "MessageSid": message_sid},
+            )
+        )
         return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
 
     @fastapi_app.post("/webhooks/openai/sip")

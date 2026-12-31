@@ -418,13 +418,16 @@ async def hangup_call(client: AsyncOpenAI, call_id: str) -> bool:
         raise
 
 
-async def create_outbound_call(
+async def create_webrtc_call(
     client: AsyncOpenAI,
     *,
     sdp: str,
     session_payload: dict[str, Any] | None = None,
 ) -> Any:
-    """Initiate an outbound OpenAI Realtime SIP call via client.realtime.calls.create."""
+    """Create a Realtime API WebRTC call via ``client.realtime.calls.create`` (returns SDP answer bytes).
+
+    Note: this endpoint handles WebRTC SDP setup, not outbound PSTN/SIP trunk dialing.
+    """
     if session_payload is not None:
         return await client.realtime.calls.create(sdp=sdp, session=session_payload)  # type: ignore[arg-type]
     return await client.realtime.calls.create(sdp=sdp)
@@ -511,7 +514,7 @@ __all__ = [
     "build_accept_payload",
     "build_agents",
     "caller_phone_from_sip_headers",
-    "create_outbound_call",
+    "create_webrtc_call",
     "hangup_call",
     "observe_call",
     "phone_from_sip_uri",

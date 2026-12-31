@@ -173,6 +173,48 @@ def test_block_unblock_and_seed_from_file(tmp_path: Path) -> None:
     assert counts == {"workers": 1, "blocked": 1}
     assert store.get_active_worker("+14165550199") is not None
     assert store.is_blocked("+14165550666") is True
+    # Missing seed file warns and returns zeros instead of crashing fresh PVC startup
+    assert store.seed_from_file(tmp_path / "does-not-exist.json") == {"workers": 0, "blocked": 0}
+
+
+def test_admin_slash_commands_and_worker_directory_fields() -> None:
+    from tlp_core.admin_commands import handle_admin_slash_command
+
+    store = Store(":memory:")
+    admin_phones = {"+14165550100"}
+
+    # Non-admin denied and audited
+    denied = handle_admin_slash_command(
+        store, "+14165559999", "/user add +14165550188 Evil Guy evil@x.com crew", admin_phones=admin_phones
+    )
+    assert denied["handled"] is True and denied["ok"] is False
+    assert denied["error"] == "unauthorized_admin"
+
+    # Admin adds, lists, disables, removes worker and manages blocklist
+    added = handle_admin_slash_command(
+        store,
+        "+14165550100",
+        "/user add +14165550188 Sam Stone sam@tlp.ca crew",
+        admin_phones=admin_phones,
+    )
+    assert added["ok"] is True
+    assert added["worker"]["first_name"] == "Sam"
+    assert added["worker"]["last_name"] == "Stone"
+    assert added["worker"]["email"] == "sam@tlp.ca"
+
+    listed = handle_admin_slash_command(store, "+14165550100", "/user list", admin_phones=admin_phones)
+    assert len(listed["workers"]) == 1
+
+    assert handle_admin_slash_command(store, "+14165550100", "/user disable +14165550188", admin_phones=admin_phones)["ok"] is True
+    assert store.get_active_worker("+14165550188") is None
+
+    assert handle_admin_slash_command(store, "+14165550100", "/user remove +14165550188", admin_phones=admin_phones)["ok"] is True
+    assert store.list_workers(include_inactive=True) == []
+
+    assert handle_admin_slash_command(store, "+14165550100", "/block +14165550666 spam", admin_phones=admin_phones)["ok"] is True
+    assert store.is_blocked("+14165550666") is True
+    assert handle_admin_slash_command(store, "+14165550100", "/unblock +14165550666", admin_phones=admin_phones)["ok"] is True
+    assert store.is_blocked("+14165550666") is False
 
 
 def test_request_office_transfer_logs_summary() -> None:

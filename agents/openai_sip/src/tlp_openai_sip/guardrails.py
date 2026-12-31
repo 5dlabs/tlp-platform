@@ -30,10 +30,13 @@ SENSITIVE_LEAK_RE = re.compile(
     r"|(?:our|internal|the)\s+(?:margin|markup)"
     r"|pay\s+(?:the\s+)?subs"
     r"|cost\s+breakdown"
+    r"|\"(?:subcontractors|budgets|contract_amount_net)\"\s*:"
     r"|bearer\s+\S{12,}"
     r"|openai_api_key|twilio_auth_token|webhook_secret|oauth_state_secret)",
     re.IGNORECASE,
 )
+
+SENSITIVE_OUTPUT_KEYS = frozenset({"subcontractors", "budgets", "contract_amount_net"})
 
 PROMPT_INJECTION_RE = re.compile(
     r"(ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions"
@@ -100,7 +103,23 @@ def _check_draft_only_tool_input(data: ToolInputGuardrailData) -> ToolGuardrailF
     return ToolGuardrailFunctionOutput.allow(output_info={"reason": "ok"})
 
 
+def _contains_sensitive_key(obj: Any) -> bool:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if str(k).lower() in SENSITIVE_OUTPUT_KEYS or _contains_sensitive_key(v):
+                return True
+        return False
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_sensitive_key(item) for item in obj)
+    return False
+
+
 def _check_sensitive_tool_output(data: ToolOutputGuardrailData) -> ToolGuardrailFunctionOutput:
+    if _contains_sensitive_key(data.output):
+        return ToolGuardrailFunctionOutput.reject_content(
+            message="[Redacted: sensitive cost or credential content removed.]",
+            output_info={"reason": "sensitive_tool_output_key_redacted"},
+        )
     out_text = data.output if isinstance(data.output, str) else json.dumps(data.output, default=str)
     if SENSITIVE_LEAK_RE.search(out_text):
         return ToolGuardrailFunctionOutput.reject_content(
