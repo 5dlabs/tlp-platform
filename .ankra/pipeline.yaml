@@ -49,10 +49,6 @@ stages:
     network: "egress-https"
     build:
       dockerfile: "Dockerfile"
-      build_args:
-        - "TARGETOS"
-        - "TARGETARCH"
-        - "VERSION"
       provenance: true
       sbom: true
 
