@@ -46,18 +46,20 @@ logger = logging.getLogger(__name__)
 ALLOWED_INITIAL_DRAFT_STATES = frozenset({"draft", "pending_office_review"})
 PRIVILEGED_TRANSITION_ROLES: dict[str, frozenset[str]] = {
     "approved": frozenset({"office", "admin"}),
-    "posting": frozenset({"system_worker", "office", "admin"}),
-    "posted": frozenset({"system_worker", "office", "admin"}),
+    "rejected": frozenset({"office", "admin"}),
+    "posting": frozenset({"system_worker"}),
+    "posted": frozenset({"system_worker"}),
 }
 
 ALLOWED_DRAFT_TRANSITIONS: dict[str, frozenset[str]] = {
-    "draft": frozenset({"pending_office_review", "conflict_flagged", "approved", "blocked_closed_period"}),
-    "pending_office_review": frozenset({"conflict_flagged", "approved", "blocked_closed_period"}),
-    "conflict_flagged": frozenset({"pending_office_review", "approved", "blocked_closed_period"}),
+    "draft": frozenset({"pending_office_review", "conflict_flagged", "approved", "rejected", "blocked_closed_period"}),
+    "pending_office_review": frozenset({"conflict_flagged", "approved", "rejected", "blocked_closed_period"}),
+    "conflict_flagged": frozenset({"pending_office_review", "approved", "rejected", "blocked_closed_period"}),
     "approved": frozenset({"posting", "blocked_closed_period"}),
+    "rejected": frozenset(),
     "posting": frozenset({"posted", "failed_retryable", "blocked_closed_period"}),
     "failed_retryable": frozenset({"posting", "blocked_closed_period"}),
-    "blocked_closed_period": frozenset({"pending_office_review", "approved"}),
+    "blocked_closed_period": frozenset({"pending_office_review", "approved", "rejected"}),
     "posted": frozenset(),
 }
 
@@ -441,15 +443,22 @@ class SurrealStore:
             existing: dict[str, Any] | None = None
             if dedup_key:
                 existing_res = self._db.query(
-                    "SELECT * FROM drafts WHERE dedup_key = $dk ORDER BY updated_at DESC LIMIT 1;",
+                    "SELECT * FROM drafts WHERE dedup_key = $dk ORDER BY updated_at DESC, created_at DESC, draft_id DESC LIMIT 1;",
                     {"dk": dedup_key},
                 ).execute()
                 existing_rows = _first_rows(existing_res)
                 if existing_rows:
                     existing = _strip_id(existing_rows[0])
 
-            if existing is not None and existing.get("state") in {"posting", "posted"}:
-                # Never overwrite terminal/in-flight drafts; log incoming payload as a separate conflict record.
+            if existing is not None and existing.get("state") in {
+                "approved",
+                "posting",
+                "posted",
+                "failed_retryable",
+                "blocked_closed_period",
+                "rejected",
+            }:
+                # Never overwrite protected/terminal drafts; log incoming payload as a separate conflict record.
                 draft_id = f"drf_{uuid.uuid4().hex[:12]}"
                 state: DraftState = "conflict_flagged"
                 doc: dict[str, Any] = {
@@ -544,18 +553,26 @@ class SurrealStore:
             return None
         return _strip_id(rows[0])
 
-    def list_drafts(self, state: DraftState | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    def list_drafts(
+        self,
+        state: DraftState | None = None,
+        draft_type: ExtendedDraftType | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: dict[str, Any] = {"lim": limit}
+        if state is not None:
+            clauses.append("state = $st")
+            params["st"] = state
+        if draft_type is not None:
+            clauses.append("draft_type = $dt")
+            params["dt"] = draft_type
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
         with self._lock:
-            if state is not None:
-                res = self._db.query(
-                    "SELECT * FROM drafts WHERE state = $st ORDER BY created_at ASC LIMIT $lim;",
-                    {"st": state, "lim": limit},
-                ).execute()
-            else:
-                res = self._db.query(
-                    "SELECT * FROM drafts ORDER BY created_at ASC LIMIT $lim;",
-                    {"lim": limit},
-                ).execute()
+            res = self._db.query(
+                f"SELECT * FROM drafts {where}ORDER BY created_at ASC LIMIT $lim;",
+                params,
+            ).execute()
         return [_strip_id(r) for r in _first_rows(res)]
 
     def transition_draft(
@@ -729,6 +746,8 @@ class SurrealStore:
         return self.get_quota_status(period_key)
 
     def get_quota_status(self, period_key: str, monthly_limit: int = 500_000) -> QuotaStatus:
+        if monthly_limit <= 0:
+            raise ValueError("monthly_limit must be positive")
         with self._lock:
             res = self._db.query(
                 'SELECT core_calls, coreplus_calls FROM type::record("api_quota_usage", $k);',
@@ -739,7 +758,9 @@ class SurrealStore:
         coreplus_calls = int(rows[0].get("coreplus_calls", 0)) if rows else 0
         utilization_pct = (coreplus_calls / monthly_limit) * 100.0
         mode: QuotaMode
-        if utilization_pct >= 95.0:
+        if utilization_pct >= 100.0:
+            mode = "hard_stop"
+        elif utilization_pct >= 95.0:
             mode = "reserve_approved_writes_only"
         elif utilization_pct >= 85.0:
             mode = "pause_background_sync"

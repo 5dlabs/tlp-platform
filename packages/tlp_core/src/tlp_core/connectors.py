@@ -6,9 +6,13 @@ Live network calls remain strictly gated until OAuth grants, secrets, and billin
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+import logging
+from typing import Any, Literal
 
 from tlp_core.surreal_store import SurrealStore
+
+logger = logging.getLogger(__name__)
+_VALID_QBO_PURPOSES: frozenset[str] = frozenset({"background_sync", "read", "approved_write"})
 
 
 @dataclass(frozen=True)
@@ -71,7 +75,7 @@ class JobberGraphQLClient:
 
 
 class QboCanadaClient:
-    """QuickBooks Online Canada client enforcing 75%/85%/95% CorePlus quota circuit breakers."""
+    """QuickBooks Online Canada client enforcing 75%/85%/95%/100% CorePlus quota circuit breakers."""
 
     def __init__(
         self,
@@ -80,6 +84,8 @@ class QboCanadaClient:
         realm_id: str = "",
         monthly_limit: int = 500_000,
     ) -> None:
+        if monthly_limit <= 0:
+            raise ValueError("monthly_limit must be positive")
         self._store = store
         self.realm_id = realm_id
         self.monthly_limit = monthly_limit
@@ -88,13 +94,28 @@ class QboCanadaClient:
         self,
         period_key: str,
         *,
-        purpose: str = "background_sync",
+        purpose: Literal["background_sync", "read", "approved_write"] = "background_sync",
+        tier: Literal["core", "coreplus"] = "coreplus",
     ) -> tuple[bool, str]:
+        if purpose not in _VALID_QBO_PURPOSES:
+            raise ValueError(f"Unsupported QBO call purpose: {purpose!r}")
+        if tier == "core":
+            return True, "core_unmetered"
         status = self._store.get_quota_status(period_key, monthly_limit=self.monthly_limit)
-        if status.mode == "reserve_approved_writes_only" and purpose != "approved_write":
+        if status.mode == "hard_stop":
             return False, status.mode
-        if status.mode == "pause_background_sync" and purpose == "background_sync":
-            return False, status.mode
+        if status.mode == "reserve_approved_writes_only":
+            return (purpose == "approved_write"), status.mode
+        if status.mode == "pause_background_sync":
+            return (purpose in {"read", "approved_write"}), status.mode
+        if status.mode == "alert":
+            logger.warning(
+                "QBO CorePlus quota alert for %s: %.2f%% (%d/%d)",
+                period_key,
+                status.utilization_pct,
+                status.coreplus_calls,
+                status.monthly_limit,
+            )
         return True, status.mode
 
 

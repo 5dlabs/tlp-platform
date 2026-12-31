@@ -110,8 +110,16 @@ def test_surreal_store_draft_lifecycle_toctou_and_conflict_revisions() -> None:
                 actor_role="office",
             )
 
-        # Illegal jump (conflict_flagged -> posted) rejected
-        with pytest.raises(ValueError, match="Illegal draft state transition"):
+        # Office cannot transition to posting/posted (reserved for system_worker)
+        with pytest.raises(PermissionError, match="not authorized"):
+            store.transition_draft(
+                d2["draft_id"],
+                expected_content_hash=d2["content_hash"],
+                new_state="posting",
+                actor="david",
+                actor_role="office",
+            )
+        with pytest.raises(PermissionError, match="not authorized"):
             store.transition_draft(
                 d2["draft_id"],
                 expected_content_hash=d2["content_hash"],
@@ -120,59 +128,64 @@ def test_surreal_store_draft_lifecycle_toctou_and_conflict_revisions() -> None:
                 actor_role="office",
             )
 
+        # Illegal jump (conflict_flagged -> posted) rejected even for system_worker
+        with pytest.raises(ValueError, match="Illegal draft state transition"):
+            store.transition_draft(
+                d2["draft_id"],
+                expected_content_hash=d2["content_hash"],
+                new_state="posted",
+                actor="worker",
+                actor_role="system_worker",
+            )
+
         # Legal lifecycle on the updated draft: conflict_flagged -> approved -> posting -> posted
-        store.transition_draft(
+        approved = store.transition_draft(
             d2["draft_id"],
             expected_content_hash=d2["content_hash"],
             new_state="approved",
             actor="david",
             actor_role="office",
         )
-        # Third conflicting update reverts even an approved draft back to conflict_flagged
+        # Conflicting update against an already-approved draft MUST NOT mutate it; creates a separate conflict draft
         d3 = store.create_draft(
             "crew_update",
             {"job": "TLP-1042", "hours": 7.0},
             "+14165550199",
             dedup_key="w1:2026-12-30:TLP-1042",
         )
-        assert d3["draft_id"] == d1["draft_id"]
+        assert d3["draft_id"] != d1["draft_id"]
         assert d3["state"] == "conflict_flagged"
-        assert len(d3["revisions"]) == 2
-        assert d3["revisions"][1]["payload"]["hours"] == 6.5
+        still_approved = store.get_draft(d1["draft_id"])
+        assert still_approved is not None
+        assert still_approved["state"] == "approved"
+        assert still_approved["content_hash"] == approved["content_hash"]
 
         store.transition_draft(
-            d3["draft_id"],
-            expected_content_hash=d3["content_hash"],
-            new_state="approved",
-            actor="david",
-            actor_role="office",
-        )
-        store.transition_draft(
-            d3["draft_id"],
-            expected_content_hash=d3["content_hash"],
+            d1["draft_id"],
+            expected_content_hash=approved["content_hash"],
             new_state="posting",
             actor="worker",
             actor_role="system_worker",
         )
         final = store.transition_draft(
-            d3["draft_id"],
-            expected_content_hash=d3["content_hash"],
+            d1["draft_id"],
+            expected_content_hash=approved["content_hash"],
             new_state="posted",
             actor="worker",
             actor_role="system_worker",
         )
         assert final["state"] == "posted"
 
-        # Dedup collision against terminal 'posted' draft must NOT mutate it; creates a separate conflict draft
+        # Dedup collision against terminal 'posted' draft must NOT mutate it; creates/updates conflict draft
         d4 = store.create_draft(
             "crew_update",
             {"job": "TLP-1042", "hours": 8.0},
             "+14165550199",
             dedup_key="w1:2026-12-30:TLP-1042",
         )
-        assert d4["draft_id"] != d3["draft_id"]
+        assert d4["draft_id"] != d1["draft_id"]
         assert d4["state"] == "conflict_flagged"
-        assert store.get_draft(d3["draft_id"])["state"] == "posted"  # type: ignore[index]
+        assert store.get_draft(d1["draft_id"])["state"] == "posted"  # type: ignore[index]
 
         # Closed period hold path on a fresh draft
         d_hold = store.create_draft("crew_update", {"job": "TLP-1043", "hours": 2.0}, "+14165550199")

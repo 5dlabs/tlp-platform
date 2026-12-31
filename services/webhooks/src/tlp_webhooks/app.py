@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any
+import hmac
+import json
+from typing import Any, Literal
 from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from openai import AsyncOpenAI, InvalidWebhookSignatureError
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tlp_core.admin_commands import handle_admin_slash_command
 from tlp_core.models import IntakeEvent, SmsParsedCrewUpdate
@@ -40,6 +42,29 @@ EMPTY_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
 
 ObserverFn = Callable[[str, TLPToolContext, str, bool], Awaitable[None]]
 SmsParserFn = Callable[[str], SmsParsedCrewUpdate]
+
+
+class OfficeDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_content_hash: str = Field(min_length=1)
+    new_state: Literal["approved", "rejected", "conflict_flagged", "pending_office_review"]
+    reason: str = Field(default="", max_length=500)
+
+
+def _parse_office_tokens(raw: str) -> dict[str, str]:
+    """Parse ``actor:token,actor:token`` into ``{token: actor}``, skipping malformed entries."""
+    mapping: dict[str, str] = {}
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item or ":" not in item:
+            continue
+        actor, token = item.split(":", 1)
+        actor = actor.strip()
+        token = token.strip()
+        if actor and token:
+            mapping[token] = actor
+    return mapping
 
 
 async def _read_capped_body(request: Request, max_bytes: int = MAX_WEBHOOK_BYTES) -> bytes:
@@ -190,47 +215,58 @@ def create_app(
     async def gmail_oauth_callback(code: str | None = None, state: str | None = None) -> dict[str, Any]:
         return _handle_oauth_callback("gmail", code, state)
 
-    def _require_office_token(request: Request) -> None:
-        if not cfg.office_token:
-            raise HTTPException(status_code=503, detail="Office review token not configured")
-        provided = request.headers.get("X-TLP-Office-Token", "").strip()
-        import hmac
+    office_token_map = _parse_office_tokens(cfg.office_tokens)
 
-        if not provided or not hmac.compare_digest(
-            provided.encode("utf-8"), cfg.office_token.encode("utf-8")
-        ):
+    def _require_office_principal(request: Request) -> str:
+        if not office_token_map:
+            raise HTTPException(status_code=503, detail="Office review tokens not configured")
+        provided = request.headers.get("X-TLP-Office-Token", "").strip()
+        provided_bytes = provided.encode("utf-8")
+        matched_actor: str | None = None
+        for token, actor in office_token_map.items():
+            if hmac.compare_digest(provided_bytes, token.encode("utf-8")):
+                matched_actor = actor
+        if not provided or matched_actor is None:
             raise HTTPException(status_code=401, detail="Invalid office review token")
+        return matched_actor
 
     @fastapi_app.get("/office/drafts")
     async def office_list_drafts(request: Request) -> dict[str, Any]:
-        _require_office_token(request)
-        if not isinstance(active_store, SurrealStore):
-            return {"drafts": [], "note": "Enable TLP_SURREAL_URL for full draft queue."}
+        _require_office_principal(request)
         drafts = active_store.list_drafts(limit=200)
-        return {"drafts": drafts}
+        serialized = [d.model_dump() if hasattr(d, "model_dump") else d for d in drafts]
+        return {"drafts": serialized}
 
     @fastapi_app.post("/office/drafts/{draft_id}/decision")
     async def office_decide_draft(draft_id: str, request: Request) -> dict[str, Any]:
-        _require_office_token(request)
+        actor = _require_office_principal(request)
         if not isinstance(active_store, SurrealStore):
             raise HTTPException(status_code=503, detail="SurrealStore required for draft transitions")
-        body = await request.json()
-        expected_hash = str(body.get("expected_content_hash", ""))
-        new_state = str(body.get("new_state", ""))
-        actor = str(body.get("actor", "office")).strip() or "office"
-        reason = str(body.get("reason", ""))
+        raw_body = await _read_capped_body(request, MAX_WEBHOOK_BYTES)
+        try:
+            parsed_json = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid JSON body: {exc}") from exc
+        if not isinstance(parsed_json, dict):
+            raise HTTPException(status_code=422, detail="Request body must be a JSON object")
+        try:
+            decision = OfficeDecisionRequest.model_validate(parsed_json)
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=exc.errors()) from exc
         try:
             updated = active_store.transition_draft(
                 draft_id,
-                expected_content_hash=expected_hash,
-                new_state=new_state,  # type: ignore[arg-type]
+                expected_content_hash=decision.expected_content_hash,
+                new_state=decision.new_state,
                 actor=actor,
                 actor_role="office",
-                reason=reason,
+                reason=decision.reason,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except (ValueError, PermissionError) as exc:
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return {"ok": True, "draft": updated}
 

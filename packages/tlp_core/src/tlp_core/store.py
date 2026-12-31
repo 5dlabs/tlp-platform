@@ -446,6 +446,45 @@ class Store:
             created_at=row["created_at"],
         )
 
+    def list_drafts(
+        self,
+        state: str | None = None,
+        draft_type: ExtendedDraftType | None = None,
+        limit: int = 100,
+    ) -> list[DraftRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if state is not None:
+            clauses.append("state = ?")
+            params.append(state)
+        if draft_type is not None:
+            clauses.append("draft_type = ?")
+            params.append(draft_type)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT draft_id, draft_type, state, content_hash, payload_json, created_by_phone, created_at
+                FROM drafts {where}
+                ORDER BY created_at ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [
+            DraftRecord(
+                draft_id=row["draft_id"],
+                draft_type=row["draft_type"],
+                state=row["state"],
+                content_hash=row["content_hash"],
+                payload=json.loads(row["payload_json"]),
+                created_by_phone=row["created_by_phone"],
+                created_at=row["created_at"],
+            )
+            for row in rows
+        ]
+
     def append_audit(
         self,
         actor: str,

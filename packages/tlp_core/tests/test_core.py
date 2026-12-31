@@ -218,6 +218,8 @@ def test_admin_slash_commands_and_worker_directory_fields() -> None:
     assert handle_admin_slash_command(store, "+14165550100", "/user add abc Sam Stone", admin_phones=admin_phones)["error"] == "invalid_phone"
     assert handle_admin_slash_command(store, "+14165550100", "/user add +14165550123 Joe Doe admin", admin_phones=admin_phones)["error"] == "invalid_email"
     assert handle_admin_slash_command(store, "+14165550100", "/user add +14165550123 Joe Doe joe@tlp.ca supergod", admin_phones=admin_phones)["error"] == "invalid_role"
+    assert handle_admin_slash_command(store, "+14165550100", "/user add +14165550124 Frank Foreman frank@tlp.ca foreman", admin_phones=admin_phones)["ok"] is True
+    assert handle_admin_slash_command(store, "+14165550100", "/user add +14165550125 David Owner david@tlp.ca owner", admin_phones=admin_phones)["ok"] is True
     store.block_number("+14165550100", reason="compromised")
     assert handle_admin_slash_command(store, "+14165550100", "/user list", admin_phones=admin_phones)["error"] == "unauthorized_admin"
     store.unblock_number("+14165550100")
@@ -288,6 +290,10 @@ def test_twilio_signature_oauth_state_non_ascii_and_body_cap() -> None:
     assert verify_oauth_state("jobber.9999999999.nonce.é", "jobber", secret, now=1_700_000_030) is False
 
     assert normalize_phone_e164("416-555-0199") == "+14165550199"
+    assert normalize_phone_e164("416-555-0199 ext 123") == "+14165550199"
+    assert normalize_phone_e164("555-0199") == ""
+    assert normalize_phone_e164("+44 20 7946 0958") == "+442079460958"
+    assert normalize_phone_e164("") == ""
     check_raw_body_size(b"x" * MAX_WEBHOOK_BYTES)
     with pytest.raises(PayloadTooLargeError):
         check_raw_body_size(b"x" * (MAX_WEBHOOK_BYTES + 1))

@@ -22,7 +22,7 @@ from tlp_core.store import Store
 from tlp_core.surreal_store import SurrealStore
 
 
-ALLOWED_ROLES = frozenset({"crew", "mason", "office", "admin"})
+ALLOWED_ROLES = frozenset({"crew", "mason", "foreman", "office", "owner", "admin"})
 
 
 def is_admin_caller(

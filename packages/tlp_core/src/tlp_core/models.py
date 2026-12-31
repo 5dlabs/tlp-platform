@@ -99,6 +99,7 @@ ExtendedDraftType = Literal[
     "labour_hours",
     "receipt_expense",
     "annotated_photo",
+    "customer_photo",
     "customer_email",
     "estimate_document",
     "invoice_reminder",
@@ -139,6 +140,7 @@ DraftState = Literal[
     "pending_office_review",
     "conflict_flagged",
     "approved",
+    "rejected",
     "posting",
     "posted",
     "failed_retryable",
@@ -150,6 +152,7 @@ QuotaMode = Literal[
     "alert",
     "pause_background_sync",
     "reserve_approved_writes_only",
+    "hard_stop",
 ]
 
 
@@ -239,3 +242,15 @@ class CustomerEmailDraft(BaseModel):
     template_type: str = Field(min_length=1, max_length=80)
     subject: str = Field(min_length=1, max_length=200)
     body_summary: str = Field(min_length=3, max_length=2000)
+
+
+class CustomerPhotoRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    customer_name: str = Field(min_length=1, max_length=160)
+    service_address: str = Field(min_length=1, max_length=240)
+    address_key: str = Field(min_length=1, max_length=240)
+    photo_ref: str = Field(min_length=1, max_length=500)
+    job_reference: str = Field(default="", max_length=120)
+    note: str = Field(default="", max_length=1000)
+    attached_at: str = Field(default_factory=utc_now_iso)

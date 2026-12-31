@@ -40,6 +40,7 @@ class TLPToolContext:
     jobber: JobberAdapter = field(default_factory=StubJobberAdapter)
     calendar: CalendarAdapter = field(default_factory=StubCalendarAdapter)
     office_transfer_target: str = "tel:+10000000000"
+    photo_upload_base_url: str = ""
 
 
 def create_quote_request(

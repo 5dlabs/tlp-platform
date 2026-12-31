@@ -19,20 +19,22 @@ class PayloadTooLargeError(ValueError):
 
 
 def normalize_phone_e164(raw: str) -> str:
-    """Normalize a phone string into compact E.164-like form (+1XXXXXXXXXX when 10-digit NA)."""
+    """Normalize a phone string into compact E.164 form (+1XXXXXXXXXX for 10/11-digit NA)."""
     if not raw:
         return ""
-    stripped = raw.strip()
+    stripped = re.sub(r"(?i)\s*(?:ext\.?|x|#)\s*\d+\s*$", "", raw.strip())
     digits = re.sub(r"\D", "", stripped)
-    if not digits or len(digits) < 7 or len(digits) > 15:
+    if not digits:
         return ""
     if stripped.startswith("+"):
-        return f"+{digits}"
+        if 8 <= len(digits) <= 15:
+            return f"+{digits}"
+        return ""
     if len(digits) == 10:
         return f"+1{digits}"
     if len(digits) == 11 and digits.startswith("1"):
         return f"+{digits}"
-    return f"+{digits}"
+    return ""
 
 
 def check_raw_body_size(body: bytes, max_bytes: int = MAX_WEBHOOK_BYTES) -> None:
