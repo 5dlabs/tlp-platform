@@ -186,6 +186,54 @@ def create_app(
     async def qbo_oauth_callback(code: str | None = None, state: str | None = None) -> dict[str, Any]:
         return _handle_oauth_callback("qbo", code, state)
 
+    @fastapi_app.get("/oauth/gmail/callback")
+    async def gmail_oauth_callback(code: str | None = None, state: str | None = None) -> dict[str, Any]:
+        return _handle_oauth_callback("gmail", code, state)
+
+    def _require_office_token(request: Request) -> None:
+        if not cfg.office_token:
+            raise HTTPException(status_code=503, detail="Office review token not configured")
+        provided = request.headers.get("X-TLP-Office-Token", "").strip()
+        import hmac
+
+        if not provided or not hmac.compare_digest(
+            provided.encode("utf-8"), cfg.office_token.encode("utf-8")
+        ):
+            raise HTTPException(status_code=401, detail="Invalid office review token")
+
+    @fastapi_app.get("/office/drafts")
+    async def office_list_drafts(request: Request) -> dict[str, Any]:
+        _require_office_token(request)
+        if not isinstance(active_store, SurrealStore):
+            return {"drafts": [], "note": "Enable TLP_SURREAL_URL for full draft queue."}
+        drafts = active_store.list_drafts(limit=200)
+        return {"drafts": drafts}
+
+    @fastapi_app.post("/office/drafts/{draft_id}/decision")
+    async def office_decide_draft(draft_id: str, request: Request) -> dict[str, Any]:
+        _require_office_token(request)
+        if not isinstance(active_store, SurrealStore):
+            raise HTTPException(status_code=503, detail="SurrealStore required for draft transitions")
+        body = await request.json()
+        expected_hash = str(body.get("expected_content_hash", ""))
+        new_state = str(body.get("new_state", ""))
+        actor = str(body.get("actor", "office")).strip() or "office"
+        reason = str(body.get("reason", ""))
+        try:
+            updated = active_store.transition_draft(
+                draft_id,
+                expected_content_hash=expected_hash,
+                new_state=new_state,  # type: ignore[arg-type]
+                actor=actor,
+                actor_role="office",
+                reason=reason,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, PermissionError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"ok": True, "draft": updated}
+
     @fastapi_app.post("/webhooks/twilio/sms")
     async def twilio_sms_webhook(request: Request) -> Response:
         raw_body = await _read_capped_body(request, MAX_WEBHOOK_BYTES)

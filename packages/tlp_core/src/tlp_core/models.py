@@ -100,6 +100,12 @@ ExtendedDraftType = Literal[
     "receipt_expense",
     "annotated_photo",
     "customer_email",
+    "estimate_document",
+    "invoice_reminder",
+    "outbound_call",
+    "sms_outbound",
+    "crew_assignment",
+    "callback_task",
 ]
 
 

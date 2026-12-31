@@ -20,6 +20,7 @@ class WebhookSettings:
     office_transfer_target: str = "tel:+10000000000"
     crew_phone_number: str = ""
     admin_phones: str = ""
+    office_token: str = ""
     seed_file: str = ""
 
     @classmethod
@@ -36,5 +37,6 @@ class WebhookSettings:
             office_transfer_target=os.getenv("TLP_OFFICE_TRANSFER_URI", "tel:+10000000000"),
             crew_phone_number=os.getenv("TLP_CREW_PHONE_NUMBER", ""),
             admin_phones=os.getenv("TLP_ADMIN_PHONES", ""),
+            office_token=os.getenv("TLP_OFFICE_TOKEN", "").strip(),
             seed_file=os.getenv("TLP_SEED_FILE", ""),
         )
