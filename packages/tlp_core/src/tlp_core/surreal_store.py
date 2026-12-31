@@ -2,7 +2,7 @@
 
 Uses SurrealKV (`surrealkv://` or `surrealkv+versioned://`) for single-writer on-disk persistence,
 or `mem://` for ephemeral tests. The same schema and queries work unchanged against a remote
-SurrealDB server URL (`ws://` / `wss://`) if scaled beyond one replica later.
+SurrealDB server URL (`wss://`) if scaled beyond one replica later.
 
 Invariants:
 - Zero second financial ledger: no direct QuickBooks posting or invoice/bill writes; ``transition_draft``

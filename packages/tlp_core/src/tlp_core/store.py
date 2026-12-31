@@ -452,25 +452,17 @@ class Store:
         draft_type: ExtendedDraftType | None = None,
         limit: int = 100,
     ) -> list[DraftRecord]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if state is not None:
-            clauses.append("state = ?")
-            params.append(state)
-        if draft_type is not None:
-            clauses.append("draft_type = ?")
-            params.append(draft_type)
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(limit)
         with self._lock:
             rows = self._conn.execute(
-                f"""
+                """
                 SELECT draft_id, draft_type, state, content_hash, payload_json, created_by_phone, created_at
-                FROM drafts {where}
+                FROM drafts
+                WHERE (? IS NULL OR state = ?)
+                  AND (? IS NULL OR draft_type = ?)
                 ORDER BY created_at ASC
                 LIMIT ?
                 """,
-                params,
+                (state, state, draft_type, draft_type, limit),
             ).fetchall()
         return [
             DraftRecord(
