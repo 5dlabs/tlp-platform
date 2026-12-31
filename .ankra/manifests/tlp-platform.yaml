@@ -40,7 +40,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: tlp-platform
-          image: registry.ankra.cloud/REPLACE_ORG/ankra-ci/tlp-platform:REPLACE_TAG
+          image: registry.ankra.cloud/org-241c26f7-1d59-4d02-b24a-1e1fef60f49a/tlp-platform:${{ ankra.image_tag }}
           imagePullPolicy: Always
           ports:
             - containerPort: 8000
@@ -48,6 +48,7 @@ spec:
           envFrom:
             - secretRef:
                 name: tlp-platform-secrets
+                optional: true
           env:
             - name: HOST
               value: "0.0.0.0"

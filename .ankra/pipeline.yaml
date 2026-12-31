@@ -1,4 +1,4 @@
-# Ankra CI pipeline for tlp-platform (5dlabs/tlp-platform).
+# Ankra CI/CD pipeline for tlp-platform (5dlabs/tlp-platform).
 apiVersion: ankra.io/v1
 kind: Pipeline
 metadata:
@@ -16,10 +16,10 @@ concurrency:
   group: "${{ ankra.repository.provider }}:${{ ankra.repository.owner }}/${{ ankra.repository.name }}-${{ ankra.ref }}"
   cancel_in_progress: true
 workspace:
-  size: "2Gi"
+  size: "6Gi"
   access: "rwo"
 defaults:
-  timeout: "15m"
+  timeout: "25m"
   network: "egress-https"
 permissions:
   contents: "read"
@@ -36,12 +36,39 @@ stages:
     run: |
       set -eu
       uv sync --locked
-      uv run --frozen pytest -q
+      uv run --frozen pytest -q -p no:cacheprovider
+
+  - name: "build"
+    kind: "build"
+    needs:
+      - "pytest"
+    network: "egress-https"
+    build:
+      dockerfile: "Dockerfile"
+      build_args:
+        - "TARGETOS"
+        - "TARGETARCH"
+        - "VERSION"
+      provenance: true
+      sbom: true
 
   - name: "gate"
     kind: "gate"
     needs:
-      - "pytest"
+      - "build"
     gate:
       require_stages:
         - "pytest"
+        - "build"
+
+  - name: "publish"
+    kind: "publish"
+    with:
+      image: "registry.ankra.cloud/org-241c26f7-1d59-4d02-b24a-1e1fef60f49a/tlp-platform"
+    needs:
+      - "gate"
+    when:
+      events:
+        - "push"
+    publish:
+      promote_from: "pull_request"
