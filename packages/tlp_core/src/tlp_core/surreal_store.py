@@ -397,6 +397,7 @@ class SurrealStore:
         created_by_phone: str,
         *,
         dedup_key: str | None = None,
+        reject_changes: bool = False,
         initial_state: DraftState = "pending_office_review",
         audit_actor: str | None = None,
         audit_action: str | None = None,
@@ -423,6 +424,11 @@ class SurrealStore:
                 existing_rows = _first_rows(existing_res)
                 if existing_rows:
                     existing = _strip_id(existing_rows[0])
+
+            if existing is not None and reject_changes:
+                if existing["draft_type"] != draft_type or existing["content_hash"] != content_hash:
+                    raise ValueError("Different content for existing request")
+                return existing
 
             if existing is not None:
                 draft_id = str(existing["draft_id"])
@@ -494,6 +500,14 @@ class SurrealStore:
         if not rows:
             return None
         return _strip_id(rows[0])
+
+    def drafts_of_type(self, kind: ExtendedDraftType) -> list[dict[str, Any]]:
+        with self._lock:
+            result = self._db.query(
+                "SELECT * FROM drafts WHERE draft_type = $kind ORDER BY created_at ASC;",
+                {"kind": kind},
+            ).execute()
+            return [_strip_id(row) for row in _first_rows(result)]
 
     def list_drafts(self, state: DraftState | None = None, limit: int = 100) -> list[dict[str, Any]]:
         with self._lock:

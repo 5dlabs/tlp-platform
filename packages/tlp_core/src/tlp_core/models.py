@@ -68,7 +68,7 @@ class CallTransferRequest(BaseModel):
 class IntakeEvent(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    source: Literal["twilio_sms", "openai_sip", "livekit_sip", "receipt_sha256"]
+    source: Literal["gmail_oauth", "twilio_sms", "openai_sip", "livekit_sip", "receipt_sha256"]
     external_id: str = Field(min_length=1, max_length=160)
     caller_phone: str = Field(default="", max_length=32)
     payload: dict[str, Any] = Field(default_factory=dict)
@@ -100,6 +100,12 @@ ExtendedDraftType = Literal[
     "receipt_expense",
     "annotated_photo",
     "customer_email",
+    "estimate",
+    "crew_shift",
+    "callback",
+    "triage",
+    "rcs_message",
+    "inbox",
 ]
 
 

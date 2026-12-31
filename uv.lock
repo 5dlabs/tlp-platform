@@ -2528,6 +2528,7 @@ version = "0.1.0"
 source = { editable = "services/webhooks" }
 dependencies = [
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "openai" },
     { name = "python-dotenv" },
     { name = "tlp-core" },
@@ -2538,6 +2539,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.168.1" },
+    { name = "httpx", specifier = ">=0.27.0" },
     { name = "openai", specifier = ">=3.69.1,<4" },
     { name = "python-dotenv", specifier = ">=1.2.4" },
     { name = "tlp-core", editable = "packages/tlp_core" },

@@ -32,6 +32,7 @@ from tlp_openai_sip.agent import (
     sip_header_value,
 )
 from tlp_openai_sip.multimodal import extract_sms_crew_update
+from tlp_webhooks.channels import GmailOAuth
 from tlp_webhooks.settings import WebhookSettings
 
 REQUIRED_OPENAI_WEBHOOK_HEADERS = ("webhook-id", "webhook-timestamp", "webhook-signature")
@@ -91,6 +92,7 @@ def create_app(
     call_registry: CallRegistry | None = None,
     observer: ObserverFn | None = None,
     sms_parser: SmsParserFn | None = None,
+    gmail: GmailOAuth | None = None,
 ) -> FastAPI:
     cfg = settings or WebhookSettings.from_env()
     if store is not None:
@@ -175,6 +177,41 @@ def create_app(
     @fastapi_app.get("/oauth/qbo/callback")
     async def qbo_oauth_callback(code: str | None = None, state: str | None = None) -> dict[str, Any]:
         return _handle_oauth_callback("qbo", code, state)
+
+    @fastapi_app.get("/oauth/gmail/callback")
+    async def gmail_callback(code: str = "", state: str = ""):
+        if gmail is None or not isinstance(active_store, SurrealStore):
+            raise HTTPException(503, "Gmail disabled")
+        await gmail.complete(active_store, state, code)
+        return {"status": "connected"}
+
+    @fastapi_app.post("/webhooks/twilio/rcs")
+    async def rcs_webhook(request: Request) -> Response:
+        if not isinstance(active_store, SurrealStore) or not cfg.rcs_sender:
+            raise HTTPException(503, "RCS disabled")
+        pairs = parse_qsl(
+            (await _read_capped_body(request)).decode("utf-8", "replace"), keep_blank_values=True
+        )
+        url = cfg.public_base_url.rstrip("/") + "/webhooks/twilio/rcs"
+        if not verify_twilio_signature(
+            url, pairs, request.headers.get("X-Twilio-Signature"), cfg.twilio_auth_token
+        ):
+            raise HTTPException(401, "Invalid signature")
+        phone = normalize_phone_e164(_first_param(pairs, "From").removeprefix("rcs:"))
+        sid = _first_param(pairs, "MessageSid").strip()
+        body = _first_param(pairs, "Body").strip()
+        if not phone or not sid or not body or _first_param(pairs, "To") != cfg.rcs_sender:
+            raise HTTPException(400, "Invalid RCS message")
+        if not active_store.is_blocked(phone):
+            active_store.create_draft(
+                "inbox",
+                {"channel": "rcs", "body": body[:2000]},
+                phone,
+                dedup_key="rcs:" + sid,
+                reject_changes=True,
+                audit_actor="twilio_rcs",
+            )
+        return Response(content=EMPTY_TWIML, media_type="application/xml")
 
     @fastapi_app.post("/webhooks/twilio/sms")
     async def twilio_sms_webhook(request: Request) -> Response:

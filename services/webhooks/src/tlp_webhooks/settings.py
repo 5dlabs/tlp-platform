@@ -15,6 +15,7 @@ class WebhookSettings:
     surreal_url: str = ""
     oauth_state_secret: str = ""
     twilio_auth_token: str = ""
+    rcs_sender: str = ""
     openai_api_key: str = ""
     openai_webhook_secret: str = ""
     office_transfer_target: str = "tel:+10000000000"
@@ -30,6 +31,7 @@ class WebhookSettings:
             db_path=os.getenv("TLP_DB_PATH", "./tlp_dev.sqlite3"),
             surreal_url=os.getenv("TLP_SURREAL_URL", "").strip(),
             oauth_state_secret=os.getenv("OAUTH_STATE_SECRET", ""),
+            rcs_sender=os.getenv("TLP_RCS_SENDER", "").strip(),
             twilio_auth_token=os.getenv("TWILIO_AUTH_TOKEN", ""),
             openai_api_key=os.getenv("OPENAI_API_KEY", ""),
             openai_webhook_secret=os.getenv("OPENAI_WEBHOOK_SECRET", ""),
