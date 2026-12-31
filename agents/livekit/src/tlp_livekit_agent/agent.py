@@ -2,7 +2,10 @@
 
 Mirrors Contender B's 3-agent handoff graph (TriageAgent -> LeadIntakeAgent / CrewUpdateAgent)
 and imports the exact same 5 application-owned tools from tlp_core.tools.
-Defaults to LiveKit Inference so STT/LLM/TTS require only LiveKit Cloud credentials.
+Defaults to LiveKit Inference so STT/LLM/TTS require only LiveKit Cloud credentials,
+and supports multi-model profiles (pipeline, openai_realtime, gemini_live), TaskGroup
+guided intake, warm-then-cold SIP transfer, background audio, session recording,
+IVR detection, LemonSlice Inference avatars (non-SIP only), and pre-dispatch live video.
 """
 
 from __future__ import annotations
@@ -21,12 +24,11 @@ from livekit.agents import (
     NotGivenOr,
     RunContext,
     ToolError,
-    TurnHandlingOptions,
     function_tool,
-    inference,
     llm,
     room_io,
 )
+from livekit.agents.voice.agent_session import VoiceActivityVideoSampler
 from livekit.plugins import noise_cancellation
 from livekit.protocol import sip as proto_sip
 
@@ -41,13 +43,22 @@ from tlp_core.tools import (
     lookup_job_status as core_lookup_job_status,
     request_office_transfer as core_request_office_transfer,
 )
+from tlp_livekit_agent.avatar import build_avatar_session, is_sip_participant
+from tlp_livekit_agent.intake import build_lead_intake_task_group, persist_intake_results
+from tlp_livekit_agent.models_config import (
+    DEFAULT_LLM_MODEL,
+    DEFAULT_STT_MODEL,
+    DEFAULT_TTS_MODEL,
+    build_session_kwargs,
+)
+from tlp_livekit_agent.telephony import (
+    build_background_audio,
+    build_recording_options,
+    build_warm_transfer_task,
+    is_ivr_detection_enabled,
+)
 
 logger = logging.getLogger("tlp_livekit_agent")
-
-# Default LiveKit Inference model descriptors (verified in livekit.agents.inference).
-DEFAULT_STT_MODEL = "deepgram/nova-3"
-DEFAULT_LLM_MODEL = "openai/gpt-4.1-mini"
-DEFAULT_TTS_MODEL = "cartesia/sonic-3"
 
 
 @dataclass
@@ -88,6 +99,7 @@ async def _run_office_transfer(
     reason: str,
     caller_name: str | None = None,
     urgency: Literal["normal", "urgent"] = "normal",
+    chat_ctx: NotGivenOr[llm.ChatContext] = NOT_GIVEN,
 ) -> dict[str, Any]:
     userdata = context.userdata
     result = core_request_office_transfer(
@@ -97,6 +109,23 @@ async def _run_office_transfer(
         caller_name=caller_name,
         urgency=urgency,
     )
+
+    warm_task = build_warm_transfer_task(
+        transfer_to=result["target_uri"],
+        reason=reason,
+        caller_name=caller_name,
+        chat_ctx=chat_ctx,
+    )
+    if warm_task is not None:
+        try:
+            warm_result = await warm_task
+            result["transfer_mode"] = "warm"
+            result["sip_transferred"] = True
+            result["human_agent_identity"] = getattr(warm_result, "human_agent_identity", "")
+            return result
+        except Exception as exc:
+            logger.warning("Warm transfer failed, falling back to cold SIP transfer: %s", exc)
+
     try:
         transferred = await transfer_sip_caller(userdata, result["target_uri"])
     except ToolError:
@@ -106,6 +135,7 @@ async def _run_office_transfer(
         raise ToolError(
             "Unable to complete live phone transfer right now; summary was logged for the office."
         ) from exc
+    result["transfer_mode"] = "cold"
     result["sip_transferred"] = transferred
     return result
 
@@ -116,11 +146,15 @@ class TriageAgent(Agent):
     def __init__(self, *, chat_ctx: NotGivenOr[llm.ChatContext | None] = NOT_GIVEN) -> None:
         super().__init__(
             instructions=(
-                "You answer phone calls for Three Little Pigs Masonry. Be concise and warm. "
+                "You answer phone calls and web/mobile video sessions for Three Little Pigs Masonry. "
+                "Be concise and warm. "
                 "Route new masonry quote requests or estimate scheduling to LeadIntakeAgent, "
                 "and route field crew job updates to CrewUpdateAgent. "
                 "For existing customer job status checks, use lookup_job_status. "
                 "When a caller needs Barbara or Christine, use request_office_transfer. "
+                "When a web or mobile caller shares live video of masonry damage (such as a chimney, "
+                "parging, retaining wall, or brick steps), briefly describe what you observe and "
+                "capture those details for the pre-dispatch estimate. "
                 "Never quote subcontractor costs, internal margins, or credentials, "
                 "and never claim anything was posted directly to QuickBooks."
             ),
@@ -149,7 +183,13 @@ class TriageAgent(Agent):
         urgency: Literal["normal", "urgent"] = "normal",
     ) -> dict[str, Any]:
         """Log a structured summary and transfer the caller to Barbara or Christine."""
-        return await _run_office_transfer(context, reason=reason, caller_name=caller_name, urgency=urgency)
+        return await _run_office_transfer(
+            context,
+            reason=reason,
+            caller_name=caller_name,
+            urgency=urgency,
+            chat_ctx=self.chat_ctx,
+        )
 
     @function_tool
     async def handoff_to_lead_intake(self, context: TLPRunContext) -> Agent:
@@ -174,7 +214,9 @@ class LeadIntakeAgent(Agent):
             instructions=(
                 "You collect new masonry quote requests for Three Little Pigs Masonry. "
                 "Gather caller name, service address, brief project summary, and optional preferred window. "
-                "Use check_availability for estimator windows and create_quote_request once details are ready. "
+                "Use check_availability for estimator windows, create_quote_request when all details are "
+                "already known, or start_guided_intake to step through name, address confirmation, and "
+                "callback number. "
                 "Call return_to_triage if the caller asks about an existing job or crew update."
             ),
             chat_ctx=chat_ctx,
@@ -209,6 +251,34 @@ class LeadIntakeAgent(Agent):
             ) from exc
 
     @function_tool
+    async def start_guided_intake(
+        self,
+        context: TLPRunContext,
+        project_summary: str,
+        preferred_window: str | None = None,
+        include_email: bool = False,
+    ) -> dict[str, Any]:
+        """Run the structured LiveKit TaskGroup workflow to collect name, address, phone, and optional email."""
+        userdata = context.userdata
+        try:
+            task_group = build_lead_intake_task_group(
+                chat_ctx=self.chat_ctx,
+                include_email=include_email,
+            )
+            group_result = await task_group
+            return persist_intake_results(
+                userdata.tool_ctx,
+                group_result.task_results,
+                project_summary=project_summary,
+                preferred_window=preferred_window,
+                fallback_phone=userdata.caller_phone or "unknown",
+            )
+        except Exception as exc:
+            raise ToolError(
+                "Could not complete guided intake right now; please gather details directly or transfer to the office."
+            ) from exc
+
+    @function_tool
     async def check_availability(
         self,
         context: TLPRunContext,
@@ -234,7 +304,13 @@ class LeadIntakeAgent(Agent):
         urgency: Literal["normal", "urgent"] = "normal",
     ) -> dict[str, Any]:
         """Log a structured summary and transfer the caller to Barbara or Christine."""
-        return await _run_office_transfer(context, reason=reason, caller_name=caller_name, urgency=urgency)
+        return await _run_office_transfer(
+            context,
+            reason=reason,
+            caller_name=caller_name,
+            urgency=urgency,
+            chat_ctx=self.chat_ctx,
+        )
 
     @function_tool
     async def return_to_triage(self, context: TLPRunContext) -> Agent:
@@ -292,7 +368,13 @@ class CrewUpdateAgent(Agent):
         urgency: Literal["normal", "urgent"] = "normal",
     ) -> dict[str, Any]:
         """Log a structured summary and transfer the caller to Barbara or Christine."""
-        return await _run_office_transfer(context, reason=reason, caller_name=caller_name, urgency=urgency)
+        return await _run_office_transfer(
+            context,
+            reason=reason,
+            caller_name=caller_name,
+            urgency=urgency,
+            chat_ctx=self.chat_ctx,
+        )
 
     @function_tool
     async def return_to_triage(self, context: TLPRunContext) -> Agent:
@@ -360,24 +442,39 @@ def create_server(tool_ctx: TLPToolContext | None = None) -> AgentServer:
             sip_participant_identity=participant.identity,
             livekit_api=ctx.api,
         )
+
+        sip_caller = is_sip_participant(participant)
+        session_kwargs = build_session_kwargs()
+        session_kwargs["ivr_detection"] = is_ivr_detection_enabled()
+        if not sip_caller:
+            session_kwargs["video_sampler"] = VoiceActivityVideoSampler(
+                speaking_fps=1.0,
+                silent_fps=0.3,
+            )
+
         session: AgentSession[TLPLiveKitUserData] = AgentSession(
-            stt=os.getenv("LIVEKIT_STT_MODEL", DEFAULT_STT_MODEL),
-            llm=os.getenv("LIVEKIT_LLM_MODEL", DEFAULT_LLM_MODEL),
-            tts=os.getenv("LIVEKIT_TTS_MODEL", DEFAULT_TTS_MODEL),
-            turn_handling=TurnHandlingOptions(
-                turn_detection=inference.TurnDetector(),
-            ),
             userdata=userdata,
+            **session_kwargs,
         )
+
+        avatar = build_avatar_session(participant=participant)
+        if avatar is not None:
+            await avatar.start(session, room=ctx.room)
+
         await session.start(
             agent=TriageAgent(),
             room=ctx.room,
+            record=build_recording_options(),
             room_options=room_io.RoomOptions(
                 audio_input=room_io.AudioInputOptions(
                     noise_cancellation=noise_cancellation.BVCTelephony(),
                 ),
             ),
         )
+
+        bg_audio = build_background_audio()
+        if bg_audio is not None:
+            await bg_audio.start(room=ctx.room, agent_session=session)
 
     return server
 
