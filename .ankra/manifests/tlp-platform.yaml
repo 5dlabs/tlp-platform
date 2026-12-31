@@ -51,7 +51,7 @@ spec:
                 optional: true
           env:
             - name: HOST
-              value: "0.0.0.0"
+              value: "::"
             - name: PORT
               value: "8000"
             - name: PUBLIC_BASE_URL
