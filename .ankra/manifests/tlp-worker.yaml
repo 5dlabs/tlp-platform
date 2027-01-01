@@ -1,0 +1,85 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tlp-worker
+  namespace: tlp-platform
+  labels:
+    app: tlp-worker
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: tlp-worker
+  template:
+    metadata:
+      labels:
+        app: tlp-worker
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: ankra-registry-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: tlp-worker
+          image: registry.ankra.cloud/org-241c26f7-1d59-4d02-b24a-1e1fef60f49a/tlp-platform:${{ ankra.image_tag }}
+          imagePullPolicy: Always
+          command:
+            - uv
+            - run
+            - --no-sync
+            - python
+            - -m
+            - tlp_workflows.worker
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          envFrom:
+            - secretRef:
+                name: tlp-platform-secrets
+                optional: true
+          env:
+            - name: TEMPORAL_ADDRESS
+              value: "us-west-2.aws.api.temporal.io:7233"
+            - name: TEMPORAL_NAMESPACE
+              value: "tlp.bre6o"
+            - name: TEMPORAL_TASK_QUEUE
+              value: "tlp-workflows"
+            - name: TEMPORAL_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: tlp-platform-secrets
+                  key: TEMPORAL_API_KEY
+                  optional: true
+            - name: TMPDIR
+              value: "/tmp"
+            - name: UV_CACHE_DIR
+              value: "/tmp/uv-cache"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}

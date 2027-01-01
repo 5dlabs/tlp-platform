@@ -26,6 +26,11 @@ from tlp_core.decision_model import (
     VALID_ROUTES,
     route_inbound_message,
 )
+from tlp_core.importer import (
+    import_lead_tracker_csv,
+    parse_money,
+    scan_address_archive,
+)
 from tlp_core.media_archive import save_media_bytes
 from tlp_core.documents import (
     CONTRACT_ADDENDUM_CLAUSES,
@@ -197,6 +202,7 @@ __all__ = [
     "generate_receipt_document",
     "generate_work_order_document",
     "holdbacks_list_status",
+    "import_lead_tracker_csv",
     "invoices_list_status",
     "leads_list_seasonal_callbacks",
     "leads_list_unanswered",
@@ -207,6 +213,7 @@ __all__ = [
     "lookup_job_status",
     "materials_lookup_job_spec",
     "normalize_phone_e164",
+    "parse_money",
     "place_customer_callback",
     "quotes_list_stale_and_close_rate",
     "reports_analyze_waste_and_variance",
@@ -216,6 +223,7 @@ __all__ = [
     "route_inbound_message",
     "route_with_decision_model",
     "save_media_bytes",
+    "scan_address_archive",
     "send_customer_sms_link",
     "sign_oauth_state",
     "tax_estimate_net_hst",
