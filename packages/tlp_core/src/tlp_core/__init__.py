@@ -21,6 +21,12 @@ from tlp_core.connectors import (
     QboCanadaClient,
     TwilioRcsClient,
 )
+from tlp_core.decision_model import (
+    HostedDecisionConfig,
+    VALID_ROUTES,
+    route_inbound_message,
+)
+from tlp_core.media_archive import save_media_bytes
 from tlp_core.documents import (
     CONTRACT_ADDENDUM_CLAUSES,
     ONTARIO_HST_RATE,
@@ -130,6 +136,7 @@ __all__ = [
     "DraftState",
     "ExtendedDraftType",
     "GmailConnector",
+    "HostedDecisionConfig",
     "IntakeEvent",
     "JobCardBudget",
     "JobRecord",
@@ -165,6 +172,7 @@ __all__ = [
     "TORONTO_TZ",
     "TwilioRcsClient",
     "UNMAPPED_COA_CATEGORY",
+    "VALID_ROUTES",
     "WorkerRecord",
     "address_get_dossier",
     "address_key",
@@ -205,7 +213,9 @@ __all__ = [
     "request_office_transfer",
     "require_role",
     "resolve_principal",
+    "route_inbound_message",
     "route_with_decision_model",
+    "save_media_bytes",
     "send_customer_sms_link",
     "sign_oauth_state",
     "tax_estimate_net_hst",

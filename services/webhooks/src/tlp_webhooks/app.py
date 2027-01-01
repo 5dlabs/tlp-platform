@@ -6,14 +6,18 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 import hmac
 import json
+import secrets
 from typing import Any, Literal
 from urllib.parse import parse_qsl
 
 from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import RedirectResponse
 from openai import AsyncOpenAI, InvalidWebhookSignatureError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tlp_core.admin_commands import handle_admin_slash_command
+from tlp_core.connectors import TwilioRcsClient
+from tlp_core.media_archive import save_media_bytes
 from tlp_core.models import IntakeEvent, SmsParsedCrewUpdate
 from tlp_core.security import (
     MAX_WEBHOOK_BYTES,
@@ -36,6 +40,7 @@ from tlp_openai_sip.agent import (
 )
 from tlp_openai_sip.multimodal import extract_sms_crew_update
 from tlp_webhooks.settings import WebhookSettings
+from tlp_webhooks.web_ui import build_web_ui_router
 
 REQUIRED_OPENAI_WEBHOOK_HEADERS = ("webhook-id", "webhook-timestamp", "webhook-signature")
 EMPTY_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response></Response>'
@@ -175,6 +180,28 @@ def create_app(
     fastapi_app.state.store = active_store
     fastapi_app.state.tool_ctx = tool_ctx
     fastapi_app.state.call_registry = registry
+
+    allowed_sso_emails = frozenset(
+        e.strip().lower() for e in cfg.allowed_sso_emails.split(",") if e.strip()
+    )
+    session_secret = cfg.session_secret or cfg.oauth_state_secret or secrets.token_hex(32)
+    fastapi_app.include_router(
+        build_web_ui_router(
+            active_store,
+            tool_ctx,
+            session_secret=session_secret,
+            google_client_id=cfg.google_client_id,
+            google_client_secret=cfg.google_client_secret,
+            public_base_url=cfg.public_base_url,
+            allowed_domain=cfg.allowed_sso_domain,
+            allowed_emails=allowed_sso_emails,
+            allow_dev_login=cfg.allow_dev_login,
+        )
+    )
+
+    @fastapi_app.get("/")
+    async def root_redirect() -> RedirectResponse:
+        return RedirectResponse(url="/app/", status_code=302)
 
     @fastapi_app.get("/health")
     async def health() -> dict[str, str]:
@@ -373,6 +400,56 @@ def create_app(
                     target_id=message_sid,
                     details={"error": type(exc).__name__},
                 )
+
+        # Process any MMS media attachments (receipts / site photos) with SHA-256 dedup & archival.
+        try:
+            num_media = min(10, max(0, int(_first_param(pairs, "NumMedia") or "0")))
+        except ValueError:
+            num_media = 0
+        if num_media > 0:
+            twilio_client = TwilioRcsClient(
+                account_sid=cfg.twilio_account_sid,
+                auth_token=cfg.twilio_auth_token,
+            )
+            for idx in range(num_media):
+                media_url = _first_param(pairs, f"MediaUrl{idx}").strip()
+                content_type = _first_param(pairs, f"MediaContentType{idx}").strip() or "application/octet-stream"
+                if not media_url:
+                    continue
+                archived: dict[str, Any] = {}
+                if cfg.twilio_account_sid and cfg.twilio_auth_token and media_url.startswith("https://"):
+                    try:
+                        data, fetched_ct, _digest = await twilio_client.fetch_media_bytes(media_url)
+                        archived = save_media_bytes(
+                            cfg.media_archive_dir,
+                            data,
+                            fetched_ct or content_type,
+                        )
+                    except Exception as exc:
+                        active_store.append_audit(
+                            actor=from_phone,
+                            action="webhook.twilio_mms.fetch_failed",
+                            target_id=message_sid,
+                            details={"index": idx, "error": type(exc).__name__},
+                        )
+                active_store.create_draft(
+                    draft_type="customer_photo",
+                    payload={
+                        "message_sid": message_sid,
+                        "worker_phone": from_phone,
+                        "media_url": media_url,
+                        "content_type": content_type,
+                        "caption": body_text[:500],
+                        "sha256": archived.get("sha256", ""),
+                        "relative_path": archived.get("relative_path", ""),
+                        "size_bytes": archived.get("size_bytes", 0),
+                    },
+                    created_by_phone=from_phone,
+                    dedup_key=f"mms:{archived['sha256']}" if archived.get("sha256") else None,
+                    audit_actor=from_phone,
+                    audit_action="webhook.twilio_mms.staged",
+                )
+
         return Response(content=EMPTY_TWIML, media_type="application/xml", status_code=200)
 
     @fastapi_app.post("/webhooks/openai/sip")

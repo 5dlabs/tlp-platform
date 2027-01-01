@@ -14,6 +14,14 @@ class WebhookSettings:
     db_path: str = "./tlp_dev.sqlite3"
     surreal_url: str = ""
     oauth_state_secret: str = ""
+    session_secret: str = ""
+    google_client_id: str = ""
+    google_client_secret: str = ""
+    allowed_sso_domain: str = "threelittlepigsmasonry.ca"
+    allowed_sso_emails: str = ""
+    allow_dev_login: bool = False
+    media_archive_dir: str = "./tlp_media"
+    twilio_account_sid: str = ""
     twilio_auth_token: str = ""
     openai_api_key: str = ""
     openai_webhook_secret: str = ""
@@ -31,6 +39,14 @@ class WebhookSettings:
             db_path=os.getenv("TLP_DB_PATH", "./tlp_dev.sqlite3"),
             surreal_url=os.getenv("TLP_SURREAL_URL", "").strip(),
             oauth_state_secret=os.getenv("OAUTH_STATE_SECRET", ""),
+            session_secret=os.getenv("TLP_SESSION_SECRET", ""),
+            google_client_id=os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip(),
+            google_client_secret=os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip(),
+            allowed_sso_domain=os.getenv("TLP_ALLOWED_SSO_DOMAIN", "threelittlepigsmasonry.ca").strip(),
+            allowed_sso_emails=os.getenv("TLP_ALLOWED_SSO_EMAILS", "").strip(),
+            allow_dev_login=os.getenv("TLP_ALLOW_DEV_LOGIN", "").strip() == "1",
+            media_archive_dir=os.getenv("TLP_MEDIA_ARCHIVE_DIR", "./tlp_media").strip(),
+            twilio_account_sid=os.getenv("TWILIO_ACCOUNT_SID", "").strip(),
             twilio_auth_token=os.getenv("TWILIO_AUTH_TOKEN", ""),
             openai_api_key=os.getenv("OPENAI_API_KEY", ""),
             openai_webhook_secret=os.getenv("OPENAI_WEBHOOK_SECRET", ""),
