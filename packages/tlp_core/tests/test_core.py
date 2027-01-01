@@ -275,7 +275,7 @@ def test_twilio_repeated_keys_signing() -> None:
 
 
 def test_twilio_signature_oauth_state_non_ascii_and_body_cap() -> None:
-    url = "https://app.threelittlepigsmasonry.ca/webhooks/twilio/sms"
+    url = "https://portal.threelittlepigsmasonry.ca/webhooks/twilio/sms"
     params = {"From": "+14165550199", "Body": "Hello", "MessageSid": "SM123"}
     token = "test-twilio-token"
     sig = compute_twilio_signature(url, params, token)

@@ -101,7 +101,7 @@ class _FakeOpenAIClient:
 
 def _make_settings(**overrides: Any) -> WebhookSettings:
     defaults: dict[str, Any] = {
-        "public_base_url": "https://app.threelittlepigsmasonry.ca",
+        "public_base_url": "https://portal.threelittlepigsmasonry.ca",
         "db_path": ":memory:",
         "oauth_state_secret": "oauth-secret-123",
         "twilio_auth_token": "twilio-token-123",
