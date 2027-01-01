@@ -55,7 +55,7 @@ spec:
             - name: PORT
               value: "8000"
             - name: PUBLIC_BASE_URL
-              value: "https://tlp-dev.5dlabs.ai"
+              value: "https://app.threelittlepigsmasonry.ca"
             - name: TLP_DB_PATH
               value: "/data/tlp.sqlite3"
             - name: TLP_SURREAL_URL

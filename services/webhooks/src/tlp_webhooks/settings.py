@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 
 @dataclass(frozen=True)
 class WebhookSettings:
-    public_base_url: str = "https://tlp-dev.5dlabs.ai"
+    public_base_url: str = "https://app.threelittlepigsmasonry.ca"
     db_path: str = "./tlp_dev.sqlite3"
     surreal_url: str = ""
     oauth_state_secret: str = ""
@@ -35,7 +35,7 @@ class WebhookSettings:
     def from_env(cls) -> WebhookSettings:
         load_dotenv()
         return cls(
-            public_base_url=os.getenv("PUBLIC_BASE_URL", "https://tlp-dev.5dlabs.ai").rstrip("/"),
+            public_base_url=os.getenv("PUBLIC_BASE_URL", "https://app.threelittlepigsmasonry.ca").rstrip("/"),
             db_path=os.getenv("TLP_DB_PATH", "./tlp_dev.sqlite3"),
             surreal_url=os.getenv("TLP_SURREAL_URL", "").strip(),
             oauth_state_secret=os.getenv("OAUTH_STATE_SECRET", ""),

@@ -22,6 +22,6 @@ options:
     description: "Number of tlp-platform pod replicas."
   - name: "public_base_url"
     type: "string"
-    default: "https://tlp-dev.5dlabs.ai"
+    default: "https://app.threelittlepigsmasonry.ca"
     required: false
     description: "Public HTTPS base URL for webhook verification and OAuth callbacks."
