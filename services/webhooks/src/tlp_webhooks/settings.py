@@ -17,6 +17,10 @@ class WebhookSettings:
     session_secret: str = ""
     google_client_id: str = ""
     google_client_secret: str = ""
+    qbo_client_id: str = ""
+    qbo_client_secret: str = ""
+    jobber_client_id: str = ""
+    jobber_client_secret: str = ""
     allowed_sso_domain: str = "threelittlepigsmasonry.ca"
     allowed_sso_emails: str = ""
     allow_dev_login: bool = False
@@ -42,6 +46,10 @@ class WebhookSettings:
             session_secret=os.getenv("TLP_SESSION_SECRET", ""),
             google_client_id=os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip(),
             google_client_secret=os.getenv("GOOGLE_OAUTH_CLIENT_SECRET", "").strip(),
+            qbo_client_id=os.getenv("QBO_CLIENT_ID", "").strip(),
+            qbo_client_secret=os.getenv("QBO_CLIENT_SECRET", "").strip(),
+            jobber_client_id=os.getenv("JOBBER_CLIENT_ID", "").strip(),
+            jobber_client_secret=os.getenv("JOBBER_CLIENT_SECRET", "").strip(),
             allowed_sso_domain=os.getenv("TLP_ALLOWED_SSO_DOMAIN", "threelittlepigsmasonry.ca").strip(),
             allowed_sso_emails=os.getenv("TLP_ALLOWED_SSO_EMAILS", "").strip(),
             allow_dev_login=os.getenv("TLP_ALLOW_DEV_LOGIN", "").strip() == "1",

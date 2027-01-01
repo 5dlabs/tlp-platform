@@ -33,8 +33,13 @@ from livekit.plugins import noise_cancellation
 from livekit.protocol import sip as proto_sip
 
 from tlp_core.access import Principal, resolve_principal
+from tlp_core.ops_tools import (
+    address_get_dossier as core_address_get_dossier,
+    warranty_list_and_log_deficiency as core_warranty_list_and_log_deficiency,
+)
 from tlp_core.phase4_tools import (
     check_service_area_and_scope as core_check_service_area_and_scope,
+    generate_daily_brief as core_generate_daily_brief,
     list_my_jobs_today as core_list_my_jobs_today,
     log_after_hours_callback as core_log_after_hours_callback,
     log_crew_hours_draft as core_log_crew_hours_draft,
@@ -533,6 +538,115 @@ class CrewUpdateAgent(Agent):
         return TriageAgent(chat_ctx=self.chat_ctx, allow_crew_handoff=allow_crew)
 
 
+_OFFICE_VOICE_ROLES: frozenset[str] = frozenset({"office", "owner", "admin"})
+_OFFICE_FORBIDDEN_MESSAGE = (
+    "I'm sorry, office and executive status tools are only available to authorized "
+    "Three Little Pigs Masonry office and management staff."
+)
+
+
+def _require_office_voice_principal(
+    userdata: TLPLiveKitUserData,
+    tool_name: str,
+) -> tuple[Principal, dict[str, Any] | None]:
+    principal = _session_principal(userdata)
+    if principal.role not in _OFFICE_VOICE_ROLES:
+        userdata.tool_ctx.store.append_audit(
+            actor=principal.phone_e164 or principal.role,
+            action=f"livekit.office_tool.{tool_name}.denied",
+            target_id=userdata.room_name or None,
+            details={"role": principal.role},
+        )
+        return principal, {
+            "ok": False,
+            "error": "forbidden",
+            "message": _OFFICE_FORBIDDEN_MESSAGE,
+        }
+    return principal, None
+
+
+class OfficeAssistantAgent(Agent):
+    """Read-only executive & office voice assistant for David and Barbara (office/owner/admin only)."""
+
+    def __init__(self, *, chat_ctx: NotGivenOr[llm.ChatContext | None] = NOT_GIVEN) -> None:
+        super().__init__(
+            instructions=(
+                "You are the read-only executive and office voice assistant for Three Little Pigs Masonry, "
+                "serving David, Barbara, and authorized office management. "
+                "Use address_get_dossier to summarize chronological history for a property address, "
+                "warranty_list_and_log_deficiency (read-only list mode) to report open warranty deficiencies "
+                "and total deficiency cost, and generate_daily_brief for a role-scoped daily operational brief. "
+                "Never modify records, never post to QuickBooks, and if a caller is not authorized, "
+                "politely explain that office status tools are restricted to management."
+            ),
+            chat_ctx=chat_ctx,
+        )
+
+    async def on_enter(self) -> None:
+        self.session.generate_reply()
+
+    @function_tool
+    async def address_get_dossier(
+        self,
+        context: TLPRunContext,
+        service_address: str,
+    ) -> dict[str, Any]:
+        """Look up the chronological per-address dossier for authorized office/management callers."""
+        userdata = context.userdata
+        principal, denied = _require_office_voice_principal(userdata, "address_get_dossier")
+        if denied is not None:
+            return denied
+        try:
+            return core_address_get_dossier(
+                userdata.tool_ctx,
+                principal=principal,
+                service_address=service_address,
+            )
+        except Exception as exc:
+            raise ToolError("Address dossier lookup is temporarily unavailable.") from exc
+
+    @function_tool
+    async def warranty_list_and_log_deficiency(
+        self,
+        context: TLPRunContext,
+    ) -> dict[str, Any]:
+        """List existing warranty and deficiency records with total cost (strictly read-only)."""
+        userdata = context.userdata
+        principal, denied = _require_office_voice_principal(
+            userdata, "warranty_list_and_log_deficiency"
+        )
+        if denied is not None:
+            return denied
+        try:
+            return core_warranty_list_and_log_deficiency(
+                userdata.tool_ctx,
+                principal=principal,
+                list_only=True,
+            )
+        except Exception as exc:
+            raise ToolError("Warranty deficiency lookup is temporarily unavailable.") from exc
+
+    @function_tool
+    async def generate_daily_brief(
+        self,
+        context: TLPRunContext,
+        brief_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Generate a role-scoped Daily Brief for authorized office/owner/admin callers."""
+        userdata = context.userdata
+        principal, denied = _require_office_voice_principal(userdata, "generate_daily_brief")
+        if denied is not None:
+            return denied
+        try:
+            return core_generate_daily_brief(
+                userdata.tool_ctx,
+                principal=principal,
+                brief_date=brief_date,
+            )
+        except Exception as exc:
+            raise ToolError("Daily brief generation is temporarily unavailable.") from exc
+
+
 def registered_domain_tool_names() -> set[str]:
     """Return the domain tool names registered across the 3 LiveKit agents (excluding handoffs)."""
     agents = (TriageAgent(), LeadIntakeAgent(), CrewUpdateAgent())
@@ -668,6 +782,7 @@ __all__ = [
     "DEFAULT_STT_MODEL",
     "DEFAULT_TTS_MODEL",
     "LeadIntakeAgent",
+    "OfficeAssistantAgent",
     "TLPLiveKitUserData",
     "TriageAgent",
     "create_server",

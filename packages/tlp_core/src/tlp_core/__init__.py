@@ -114,6 +114,10 @@ from tlp_core.security import (
     verify_twilio_signature,
 )
 from tlp_core.store import Store, compute_content_hash
+from tlp_core.subcontractor_dispatch import (
+    build_subcontractor_job_packet,
+    scrub_cost_and_margin_text,
+)
 from tlp_core.surreal_store import ALLOWED_DRAFT_TRANSITIONS, SurrealStore, UNMAPPED_COA_CATEGORY
 from tlp_core.tools import (
     TOOL_NAMES,
@@ -182,6 +186,7 @@ __all__ = [
     "address_get_dossier",
     "address_key",
     "attach_customer_photo",
+    "build_subcontractor_job_packet",
     "check_availability",
     "check_raw_body_size",
     "check_service_area_and_scope",
@@ -224,6 +229,7 @@ __all__ = [
     "route_with_decision_model",
     "save_media_bytes",
     "scan_address_archive",
+    "scrub_cost_and_margin_text",
     "send_customer_sms_link",
     "sign_oauth_state",
     "tax_estimate_net_hst",

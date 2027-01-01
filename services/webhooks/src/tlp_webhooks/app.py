@@ -10,6 +10,7 @@ import secrets
 from typing import Any, Literal
 from urllib.parse import parse_qsl
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from openai import AsyncOpenAI, InvalidWebhookSignatureError
@@ -39,6 +40,7 @@ from tlp_openai_sip.agent import (
     sip_header_value,
 )
 from tlp_openai_sip.multimodal import extract_sms_crew_update
+from tlp_webhooks.oauth_exchange import OAuthProvider, exchange_and_store_oauth_code
 from tlp_webhooks.settings import WebhookSettings
 from tlp_webhooks.web_ui import build_web_ui_router
 
@@ -122,6 +124,8 @@ def create_app(
     call_registry: CallRegistry | None = None,
     observer: ObserverFn | None = None,
     sms_parser: SmsParserFn | None = None,
+    on_draft_approved: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+    oauth_http_client: Any = None,
 ) -> FastAPI:
     cfg = settings or WebhookSettings.from_env()
     owns_store = store is None
@@ -207,7 +211,20 @@ def create_app(
     async def health() -> dict[str, str]:
         return {"status": "ok", "service": "tlp-webhooks"}
 
-    def _handle_oauth_callback(provider: str, code: str | None, state: str | None) -> dict[str, Any]:
+    def _oauth_credentials_for(provider: OAuthProvider) -> tuple[str, str]:
+        if provider == "qbo":
+            return cfg.qbo_client_id, cfg.qbo_client_secret
+        if provider == "jobber":
+            return cfg.jobber_client_id, cfg.jobber_client_secret
+        return cfg.google_client_id, cfg.google_client_secret
+
+    async def _handle_oauth_callback(
+        provider: OAuthProvider,
+        code: str | None,
+        state: str | None,
+        *,
+        realm_id: str = "",
+    ) -> dict[str, Any]:
         if not code:
             raise HTTPException(status_code=400, detail="Missing OAuth authorization code")
         if not verify_oauth_state(state, provider, cfg.oauth_state_secret):
@@ -221,26 +238,75 @@ def create_app(
         active_store.append_audit(
             actor="oauth_callback",
             action=f"oauth.{provider}.callback_verified",
-            target_id=None,
+            target_id=realm_id or None,
             details={"provider": provider, "code_present": True},
         )
+        client_id, client_secret = _oauth_credentials_for(provider)
+        redirect_uri = f"{cfg.public_base_url.rstrip('/')}/oauth/{provider}/callback"
+        try:
+            if isinstance(oauth_http_client, httpx.AsyncBaseTransport):
+                async with httpx.AsyncClient(transport=oauth_http_client) as transport_client:
+                    exchange_result = await exchange_and_store_oauth_code(
+                        provider,
+                        code=code,
+                        redirect_uri=redirect_uri,
+                        store=active_store,
+                        client_id=client_id,
+                        client_secret=client_secret,
+                        realm_id=realm_id,
+                        http_client=transport_client,
+                    )
+            else:
+                exchange_result = await exchange_and_store_oauth_code(
+                    provider,
+                    code=code,
+                    redirect_uri=redirect_uri,
+                    store=active_store,
+                    client_id=client_id,
+                    client_secret=client_secret,
+                    realm_id=realm_id,
+                    http_client=oauth_http_client,
+                )
+        except httpx.HTTPError as exc:
+            active_store.append_audit(
+                actor="oauth_callback",
+                action=f"oauth.{provider}.exchange_failed",
+                target_id=realm_id or None,
+                details={"provider": provider, "error": type(exc).__name__},
+            )
+            raise HTTPException(status_code=502, detail="OAuth token exchange failed") from exc
+
+        if exchange_result.get("exchanged"):
+            return {
+                "status": "exchanged",
+                "provider": provider,
+                "exchanged": True,
+                "realm_id": exchange_result.get("realm_id", realm_id),
+                "expires_in": exchange_result.get("expires_in"),
+            }
         return {
             "status": "verified",
             "provider": provider,
-            "message": "OAuth state verified; token exchange remains gated until approved.",
+            "exchanged": False,
+            "reason": exchange_result.get("reason", "credentials_not_configured"),
+            "message": "OAuth state verified; token exchange remains gated until credentials are configured.",
         }
 
     @fastapi_app.get("/oauth/jobber/callback")
     async def jobber_oauth_callback(code: str | None = None, state: str | None = None) -> dict[str, Any]:
-        return _handle_oauth_callback("jobber", code, state)
+        return await _handle_oauth_callback("jobber", code, state)
 
     @fastapi_app.get("/oauth/qbo/callback")
-    async def qbo_oauth_callback(code: str | None = None, state: str | None = None) -> dict[str, Any]:
-        return _handle_oauth_callback("qbo", code, state)
+    async def qbo_oauth_callback(
+        code: str | None = None,
+        state: str | None = None,
+        realmId: str | None = None,
+    ) -> dict[str, Any]:
+        return await _handle_oauth_callback("qbo", code, state, realm_id=realmId or "")
 
     @fastapi_app.get("/oauth/gmail/callback")
     async def gmail_oauth_callback(code: str | None = None, state: str | None = None) -> dict[str, Any]:
-        return _handle_oauth_callback("gmail", code, state)
+        return await _handle_oauth_callback("gmail", code, state)
 
     office_token_map = _parse_office_tokens(cfg.office_tokens)
 
@@ -295,6 +361,19 @@ def create_app(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if decision.new_state == "approved":
+            active_store.append_audit(
+                actor=actor,
+                action="office.draft.dispatch_ready",
+                target_id=draft_id,
+                details={
+                    "draft_type": updated.get("draft_type", ""),
+                    "content_hash": updated.get("content_hash", ""),
+                    "hook_configured": on_draft_approved is not None,
+                },
+            )
+            if on_draft_approved is not None:
+                await on_draft_approved(updated)
         return {"ok": True, "draft": updated}
 
     @fastapi_app.post("/webhooks/twilio/sms")

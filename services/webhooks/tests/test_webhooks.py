@@ -12,6 +12,7 @@ from openai.types.webhooks.realtime_call_incoming_webhook_event import (
 
 from tlp_core.security import MAX_WEBHOOK_BYTES, compute_twilio_signature, sign_oauth_state
 from tlp_core.store import Store
+from tlp_core.surreal_store import SurrealStore
 from tlp_core.tools import TLPToolContext
 from tlp_openai_sip.agent import CallRegistry
 from tlp_webhooks.app import create_app
@@ -332,3 +333,187 @@ def test_openai_sip_webhook_typed_event_retry_after_error_blocklist_and_crew_lin
         raise_server_exceptions=False,
     )
     assert fr_test_client.post("/webhooks/openai/sip", content=b"{}", headers=valid_headers).status_code == 500
+
+
+def test_oauth_callback_code_exchange_and_unconfigured_fallback() -> None:
+    http_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        http_calls.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "super-secret-access-token",
+                "refresh_token": "super-secret-refresh-token",
+                "expires_in": 3600,
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+
+    # Unconfigured credentials -> clean fallback with exchanged=False and zero HTTP calls
+    unconfigured_store = SurrealStore("mem://")
+    try:
+        unconfigured_client = TestClient(
+            create_app(
+                settings=_make_settings(),
+                store=unconfigured_store,
+                oauth_http_client=transport,
+            )
+        )
+        for provider in ("jobber", "qbo", "gmail"):
+            state = sign_oauth_state(provider, "oauth-secret-123")
+            resp = unconfigured_client.get(
+                f"/oauth/{provider}/callback",
+                params={"code": "auth-code", "state": state},
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert body["provider"] == provider
+            assert body["exchanged"] is False
+        assert http_calls == []
+    finally:
+        unconfigured_store.close()
+
+    # Configured credentials -> exchanges code, stores SurrealStore token metadata, audits without leaking secrets
+    configured_store = SurrealStore("mem://")
+    try:
+        cfg = _make_settings(
+            qbo_client_id="qbo-cid",
+            qbo_client_secret="qbo-csec",
+            jobber_client_id="jobber-cid",
+            jobber_client_secret="jobber-csec",
+            google_client_id="gmail-cid",
+            google_client_secret="gmail-csec",
+        )
+        configured_client = TestClient(
+            create_app(
+                settings=cfg,
+                store=configured_store,
+                oauth_http_client=transport,
+            )
+        )
+
+        qbo_resp = configured_client.get(
+            "/oauth/qbo/callback",
+            params={
+                "code": "qbo-code",
+                "state": sign_oauth_state("qbo", cfg.oauth_state_secret),
+                "realmId": "934145000099",
+            },
+        )
+        assert qbo_resp.status_code == 200
+        qbo_body = qbo_resp.json()
+        assert qbo_body["exchanged"] is True
+        assert qbo_body["provider"] == "qbo"
+        assert qbo_body["realm_id"] == "934145000099"
+        assert qbo_body["expires_in"] == 3600
+        assert "super-secret-access-token" not in qbo_resp.text
+
+        jobber_resp = configured_client.get(
+            "/oauth/jobber/callback",
+            params={
+                "code": "jobber-code",
+                "state": sign_oauth_state("jobber", cfg.oauth_state_secret),
+            },
+        )
+        assert jobber_resp.status_code == 200
+        assert jobber_resp.json()["exchanged"] is True
+
+        gmail_resp = configured_client.get(
+            "/oauth/gmail/callback",
+            params={
+                "code": "gmail-code",
+                "state": sign_oauth_state("gmail", cfg.oauth_state_secret),
+            },
+        )
+        assert gmail_resp.status_code == 200
+        assert gmail_resp.json()["exchanged"] is True
+
+        assert len(http_calls) == 3
+        audit_actions = {a["action"] for a in configured_store.list_audit_events()}
+        assert "oauth.qbo.token_exchanged" in audit_actions
+        assert "oauth.jobber.token_exchanged" in audit_actions
+        assert "oauth.gmail.token_exchanged" in audit_actions
+
+        for provider in ("qbo", "jobber", "gmail"):
+            res = configured_store._db.query(
+                'SELECT * FROM type::record("qbo_oauth_tokens", $k);',
+                {"k": provider},
+            ).execute()
+            rows = res[0] if isinstance(res, list) and res and isinstance(res[0], list) else res
+            assert isinstance(rows, list) and len(rows) == 1
+            assert rows[0]["provider"] == provider
+    finally:
+        configured_store.close()
+
+
+def test_office_draft_decision_invokes_on_draft_approved_only_on_approval() -> None:
+    store = SurrealStore("mem://")
+    approved_drafts: list[dict[str, Any]] = []
+
+    async def _on_approved(draft: dict[str, Any]) -> None:
+        approved_drafts.append(draft)
+
+    try:
+        cfg = _make_settings(office_tokens="barbara:office-secret-tok")
+        client = TestClient(
+            create_app(
+                settings=cfg,
+                store=store,
+                on_draft_approved=_on_approved,
+            )
+        )
+        headers = {"X-TLP-Office-Token": "office-secret-tok"}
+
+        draft_reject = store.create_draft(
+            draft_type="crew_update",
+            payload={"summary": "Reject me", "hours_reported": 2.0},
+            created_by_phone="+14165550199",
+        )
+        draft_approve = store.create_draft(
+            draft_type="crew_update",
+            payload={"summary": "Approve me", "hours_reported": 4.5},
+            created_by_phone="+14165550199",
+        )
+
+        rej_resp = client.post(
+            f"/office/drafts/{draft_reject['draft_id']}/decision",
+            headers=headers,
+            json={
+                "expected_content_hash": draft_reject["content_hash"],
+                "new_state": "rejected",
+                "reason": "duplicate",
+            },
+        )
+        assert rej_resp.status_code == 200
+        assert rej_resp.json()["draft"]["state"] == "rejected"
+        assert approved_drafts == []
+        assert not any(
+            a["action"] == "office.draft.dispatch_ready" and a["target_id"] == draft_reject["draft_id"]
+            for a in store.list_audit_events()
+        )
+
+        app_resp = client.post(
+            f"/office/drafts/{draft_approve['draft_id']}/decision",
+            headers=headers,
+            json={
+                "expected_content_hash": draft_approve["content_hash"],
+                "new_state": "approved",
+                "reason": "verified",
+            },
+        )
+        assert app_resp.status_code == 200
+        assert app_resp.json()["draft"]["state"] == "approved"
+        assert len(approved_drafts) == 1
+        assert approved_drafts[0]["draft_id"] == draft_approve["draft_id"]
+        assert approved_drafts[0]["state"] == "approved"
+        assert any(
+            a["action"] == "office.draft.dispatch_ready"
+            and a["target_id"] == draft_approve["draft_id"]
+            and a["actor"] == "barbara"
+            and a["details"]["hook_configured"] is True
+            for a in store.list_audit_events()
+        )
+    finally:
+        store.close()

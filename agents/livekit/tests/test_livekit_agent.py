@@ -8,12 +8,16 @@ import pytest
 from livekit.agents import AgentSession, ToolError, inference, llm
 from livekit.protocol import sip as proto_sip
 
+from tlp_core.access import Principal
+from tlp_core.documents import generate_quote_document
+from tlp_core.ops_tools import warranty_list_and_log_deficiency as core_warranty_deficiency
 from tlp_core.store import Store
 from tlp_core.tools import TOOL_NAMES, TLPToolContext
 from tlp_livekit_agent.agent import (
     CrewUpdateAgent,
     DEFAULT_LLM_MODEL,
     LeadIntakeAgent,
+    OfficeAssistantAgent,
     TLPLiveKitUserData,
     TriageAgent,
     registered_domain_tool_names,
@@ -163,6 +167,77 @@ async def test_livekit_office_transfer_checks_sip_status() -> None:
             run_ctx,  # type: ignore[arg-type]
             reason="Retry transfer",
         )
+
+
+async def test_livekit_office_assistant_read_only_tools_and_rbac() -> None:
+    store = Store(":memory:")
+    store.upsert_worker("+14165550199", "Marco", role="mason", active=True)
+    store.upsert_worker("+14165550188", "Tony", role="foreman", active=True)
+    store.upsert_worker("+14165550101", "Barbara", role="office", active=True)
+    store.upsert_worker("+14165550102", "David", role="owner", active=True)
+    ctx = TLPToolContext(store=store, office_transfer_target="tel:+14165550100")
+
+    # Seed one quote document and one deficiency record for read-only voice queries
+    barbara = Principal("+14165550101", "office")
+    generate_quote_document(
+        ctx,
+        principal=barbara,
+        owner_name="Jordan",
+        service_address="88 Cedar St, Toronto",
+        phone="+14165550123",
+        email="jordan@example.com",
+        scope_of_work="Rebuild brick porch steps",
+    )
+    core_warranty_deficiency(
+        ctx,
+        principal=barbara,
+        job_number="TLP-2001",
+        service_address="88 Cedar St, Toronto",
+        description="Loose coping stone",
+        deficiency_cost=225.0,
+    )
+    initial_draft_count = len(store.list_drafts(limit=500))
+
+    office_agent = OfficeAssistantAgent()
+
+    # Barbara (office) succeeds on all 3 read-only executive/ops voice tools
+    office_ctx = _FakeRunContext(userdata=TLPLiveKitUserData(tool_ctx=ctx, caller_phone="+14165550101"))
+    dossier = await office_agent.address_get_dossier(office_ctx, service_address="88 Cedar St, Toronto")  # type: ignore[arg-type]
+    assert dossier["ok"] is True
+    assert dossier["record_count"] == 2
+
+    deficiencies = await office_agent.warranty_list_and_log_deficiency(office_ctx)  # type: ignore[arg-type]
+    assert deficiencies["ok"] is True
+    assert deficiencies["created_draft_id"] is None
+    assert deficiencies["count"] == 1
+    assert deficiencies["total_deficiency_cost"] == 225.0
+    # Strictly read-only: no new drafts created
+    assert len(store.list_drafts(limit=500)) == initial_draft_count
+
+    barbara_brief = await office_agent.generate_daily_brief(office_ctx, brief_date="2027-01-01")  # type: ignore[arg-type]
+    assert barbara_brief["ok"] is True
+    assert barbara_brief["role"] == "barbara"
+
+    # David (owner) receives owner-scoped brief
+    owner_ctx = _FakeRunContext(userdata=TLPLiveKitUserData(tool_ctx=ctx, caller_phone="+14165550102"))
+    david_brief = await office_agent.generate_daily_brief(owner_ctx, brief_date="2027-01-01")  # type: ignore[arg-type]
+    assert david_brief["ok"] is True
+    assert david_brief["role"] == "david"
+
+    # Strict RBAC: customer, crew/mason, and foreman all receive polite forbidden response
+    for denied_phone in ("+14165559999", "+14165550199", "+14165550188"):
+        denied_ctx = _FakeRunContext(userdata=TLPLiveKitUserData(tool_ctx=ctx, caller_phone=denied_phone))
+        for res in (
+            await office_agent.address_get_dossier(denied_ctx, service_address="88 Cedar St, Toronto"),  # type: ignore[arg-type]
+            await office_agent.warranty_list_and_log_deficiency(denied_ctx),  # type: ignore[arg-type]
+            await office_agent.generate_daily_brief(denied_ctx, brief_date="2027-01-01"),  # type: ignore[arg-type]
+        ):
+            assert res["ok"] is False
+            assert res["error"] == "forbidden"
+            assert "authorized" in res["message"].lower()
+
+    # Existing 9-tool customer/crew parity remains intact
+    assert registered_domain_tool_names() == set(TOOL_NAMES)
 
 
 @pytest.mark.skipif(

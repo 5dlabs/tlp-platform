@@ -12,9 +12,11 @@ from openai.types.webhooks.realtime_call_incoming_webhook_event import (
     RealtimeCallIncomingWebhookEvent,
 )
 
+from tlp_core.access import Principal
 from tlp_core.store import Store
 from tlp_core.tools import TOOL_NAMES, TLPToolContext
 from tlp_livekit_agent.agent import CrewUpdateAgent, LeadIntakeAgent, TriageAgent
+from tlp_openai_sip.multimodal import build_office_assistant_agent
 from tlp_openai_sip.agent import (
     CallRegistry,
     FORBIDDEN_SIP_TURN_DETECTION_KEYS,
@@ -291,4 +293,209 @@ async def test_observe_call_normal_close_and_connect_failure() -> None:
         "+14165550123",
         log_transcripts=False,
         runner_factory=lambda _agent, _cfg: _FailingRunner(),
+    )
+
+
+async def test_office_assistant_branded_docs_ops_tools_and_rbac() -> None:
+    ctx = _make_ctx()
+    expected_new_tools = {
+        "generate_quote_document",
+        "generate_contract_document",
+        "generate_work_order_document",
+        "dispatch_check_readiness",
+        "materials_lookup_job_spec",
+        "address_get_dossier",
+        "warranty_list_and_log_deficiency",
+        "quotes_list_stale_and_close_rate",
+        "leads_list_unanswered",
+    }
+    mutating_new_tools = {
+        "generate_quote_document",
+        "generate_contract_document",
+        "generate_work_order_document",
+        "warranty_list_and_log_deficiency",
+    }
+    readonly_new_tools = expected_new_tools - mutating_new_tools
+
+    office_agent = build_office_assistant_agent(
+        ctx,
+        principal=Principal("+14165550100", "office"),
+        enable_web_search=False,
+        enable_code_interpreter=False,
+    )
+    tools_by_name = {getattr(t, "name", ""): t for t in office_agent.tools}
+    assert expected_new_tools.issubset(tools_by_name.keys())
+    for name in mutating_new_tools:
+        assert tools_by_name[name].needs_approval is True, f"{name} must require approval"
+    for name in readonly_new_tools:
+        assert not tools_by_name[name].needs_approval, f"{name} should be read-only"
+
+    async def _invoke(tool_name: str, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_args = json.dumps(payload)
+        tc = ToolContext(
+            context=None,
+            tool_name=tool_name,
+            tool_call_id=f"tc_{tool_name}",
+            tool_arguments=raw_args,
+        )
+        raw_out = await tools_by_name[tool_name].on_invoke_tool(tc, raw_args)
+        return json.loads(raw_out) if isinstance(raw_out, str) else raw_out
+
+    quote_res = await _invoke(
+        "generate_quote_document",
+        {
+            "owner_name": "Alex Homeowner",
+            "service_address": "123 Brick Ln, Toronto",
+            "phone": "+14165550123",
+            "email": "alex@example.com",
+            "scope_of_work": "Repoint front chimney",
+        },
+    )
+    assert quote_res["ok"] is True
+    assert quote_res["state"] == "pending_office_review"
+
+    contract_res = await _invoke(
+        "generate_contract_document",
+        {
+            "contract_number": "C-2027-01",
+            "owner_name": "Alex Homeowner",
+            "service_address": "123 Brick Ln, Toronto",
+            "phone": "+14165550123",
+            "email": "alex@example.com",
+            "scope_of_work": "Repoint front chimney",
+            "subtotal": 1000.0,
+            "deposit_amount": 300.0,
+        },
+    )
+    assert contract_res["ok"] is True
+    assert contract_res["total"] == 1130.0
+
+    wo_res = await _invoke(
+        "generate_work_order_document",
+        {
+            "owner_name": "Alex Homeowner",
+            "service_address": "123 Brick Ln, Toronto",
+            "primary_contact_phone": "+14165550123",
+            "email": "alex@example.com",
+            "work_to_be_performed": "Repoint 40 sq ft chimney",
+            "job_reference": "TLP-1042",
+        },
+    )
+    assert wo_res["ok"] is True
+    assert "$" not in wo_res["html"]
+
+    def_res = await _invoke(
+        "warranty_list_and_log_deficiency",
+        {
+            "job_number": "TLP-1042",
+            "service_address": "123 Brick Ln, Toronto",
+            "description": "Hairline mortar crack on cap",
+            "deficiency_cost": 150.0,
+        },
+    )
+    assert def_res["ok"] is True
+    assert def_res["count"] == 1
+    assert def_res["total_deficiency_cost"] == 150.0
+
+    dossier_res = await _invoke("address_get_dossier", {"service_address": "123 Brick Ln, Toronto"})
+    assert dossier_res["ok"] is True
+    assert dossier_res["record_count"] == 4
+
+    readiness_res = await _invoke(
+        "dispatch_check_readiness",
+        {
+            "upcoming_jobs": [
+                {
+                    "job_number": "TLP-1042",
+                    "service_address": "123 Brick Ln, Toronto",
+                    "hours_until_start": 24,
+                    "contract_signed": True,
+                    "deposit_received": False,
+                }
+            ]
+        },
+    )
+    assert readiness_res["ok"] is True
+    assert readiness_res["blocked_count"] == 1
+
+    mat_res = await _invoke(
+        "materials_lookup_job_spec",
+        {
+            "job_specs": [
+                {
+                    "job_number": "TLP-1042",
+                    "service_address": "123 Brick Ln, Toronto",
+                    "stone_type": "Limestone",
+                    "colour": "Buff",
+                    "mortar_spec": "Type N",
+                }
+            ],
+            "query": "TLP-1042",
+            "yard_stock": {"limestone": 12.0},
+        },
+    )
+    assert mat_res["ok"] is True
+    assert mat_res["count"] == 1
+
+    quotes_res = await _invoke(
+        "quotes_list_stale_and_close_rate",
+        {
+            "quotes": [
+                {"quote_id": "Q1", "status": "won", "estimator": "David"},
+                {"quote_id": "Q2", "status": "lost", "estimator": "David"},
+            ]
+        },
+    )
+    assert quotes_res["ok"] is True
+    assert quotes_res["overall_close_rate_pct"] == 50.0
+
+    leads_res = await _invoke(
+        "leads_list_unanswered",
+        {
+            "leads": [
+                {
+                    "lead_id": "L1",
+                    "customer_name": "Pat",
+                    "received_at": "2020-01-01T00:00:00Z",
+                }
+            ],
+            "since_hours": 24.0,
+        },
+    )
+    assert leads_res["ok"] is True
+    assert leads_res["count"] == 1
+
+    # Strict RBAC: customer and crew receive none of the 9 office/ops tools
+    for denied_role in ("customer", "crew"):
+        denied_agent = build_office_assistant_agent(
+            ctx,
+            principal=Principal("+14165550199", denied_role),
+            enable_web_search=False,
+            enable_code_interpreter=False,
+        )
+        denied_names = {getattr(t, "name", "") for t in denied_agent.tools}
+        assert denied_names.isdisjoint(expected_new_tools)
+
+    # Foreman receives only field-ops subset (work order, dispatch readiness, materials)
+    foreman_agent = build_office_assistant_agent(
+        ctx,
+        principal=Principal("+14165550188", "foreman"),
+        enable_web_search=False,
+        enable_code_interpreter=False,
+    )
+    foreman_names = {getattr(t, "name", "") for t in foreman_agent.tools}
+    assert {
+        "generate_work_order_document",
+        "dispatch_check_readiness",
+        "materials_lookup_job_spec",
+    }.issubset(foreman_names)
+    assert foreman_names.isdisjoint(
+        {
+            "generate_quote_document",
+            "generate_contract_document",
+            "address_get_dossier",
+            "warranty_list_and_log_deficiency",
+            "quotes_list_stale_and_close_rate",
+            "leads_list_unanswered",
+        }
     )

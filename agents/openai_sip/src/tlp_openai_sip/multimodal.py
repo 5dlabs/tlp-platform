@@ -20,12 +20,26 @@ from agents.decorators import tool
 from agents.mcp import MCPServer
 
 from tlp_core.access import Principal, TOOL_ROLES
+from tlp_core.documents import (
+    ONTARIO_HST_RATE,
+    generate_contract_document,
+    generate_quote_document,
+    generate_work_order_document,
+)
 from tlp_core.models import (
     AnnotatedPhotoDraft,
     CustomerEmailDraft,
     IntakeEvent,
     ReceiptExpenseDraft,
     SmsParsedCrewUpdate,
+)
+from tlp_core.ops_tools import (
+    address_get_dossier,
+    dispatch_check_readiness,
+    leads_list_unanswered,
+    materials_lookup_job_spec,
+    quotes_list_stale_and_close_rate,
+    warranty_list_and_log_deficiency,
 )
 from tlp_core.phase4_tools import (
     RoutedDispatch,
@@ -519,6 +533,203 @@ def build_office_assistant_agent(
         """Generate a role-scoped Daily Brief for the authenticated principal."""
         return generate_daily_brief(ctx, principal=principal, brief_date=brief_date)
 
+    @tool(
+        name_override="generate_quote_document",
+        needs_approval=True,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def generate_quote_document_tool(
+        owner_name: str,
+        service_address: str,
+        phone: str,
+        email: str,
+        scope_of_work: str,
+        quote_date: str = "",
+        pages: Literal[1, 2] = 1,
+    ) -> dict[str, Any]:
+        """Generate a branded TLP Quote draft (1-page or 2-page layout) pending office approval."""
+        return generate_quote_document(
+            ctx,
+            principal=principal,
+            owner_name=owner_name,
+            service_address=service_address,
+            phone=phone,
+            email=email,
+            scope_of_work=scope_of_work,
+            quote_date=quote_date,
+            pages=pages,
+        )
+
+    @tool(
+        name_override="generate_contract_document",
+        needs_approval=True,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def generate_contract_document_tool(
+        contract_number: str,
+        owner_name: str,
+        service_address: str,
+        phone: str,
+        email: str,
+        scope_of_work: str,
+        subtotal: float,
+        deposit_amount: float = 0.0,
+        hst_rate: float = ONTARIO_HST_RATE,
+        contract_date: str = "",
+    ) -> dict[str, Any]:
+        """Generate a branded TLP Contract + Page 2 Addendum draft with deterministic HST and deposit math."""
+        return generate_contract_document(
+            ctx,
+            principal=principal,
+            contract_number=contract_number,
+            owner_name=owner_name,
+            service_address=service_address,
+            phone=phone,
+            email=email,
+            scope_of_work=scope_of_work,
+            subtotal=subtotal,
+            deposit_amount=deposit_amount,
+            hst_rate=hst_rate,
+            contract_date=contract_date,
+        )
+
+    @tool(
+        name_override="generate_work_order_document",
+        needs_approval=True,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def generate_work_order_document_tool(
+        owner_name: str,
+        service_address: str,
+        primary_contact_phone: str,
+        email: str,
+        work_to_be_performed: str,
+        job_reference: str = "",
+        work_order_date: str = "",
+    ) -> dict[str, Any]:
+        """Generate a strictly cost-free crew Work Order draft pending office approval."""
+        return generate_work_order_document(
+            ctx,
+            principal=principal,
+            owner_name=owner_name,
+            service_address=service_address,
+            primary_contact_phone=primary_contact_phone,
+            email=email,
+            work_to_be_performed=work_to_be_performed,
+            job_reference=job_reference,
+            work_order_date=work_order_date,
+        )
+
+    @tool(
+        name_override="dispatch_check_readiness",
+        strict_mode=False,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def dispatch_check_readiness_tool(
+        upcoming_jobs: list[dict[str, Any]],
+        within_hours: int = 72,
+    ) -> dict[str, Any]:
+        """Audit upcoming jobs for 72h pre-dispatch gates (contract, deposit, materials, bin, sub)."""
+        return dispatch_check_readiness(
+            principal=principal,
+            upcoming_jobs=upcoming_jobs,
+            within_hours=within_hours,
+        )
+
+    @tool(
+        name_override="materials_lookup_job_spec",
+        strict_mode=False,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def materials_lookup_job_spec_tool(
+        job_specs: list[dict[str, Any]],
+        query: str,
+        yard_stock: dict[str, float] | None = None,
+    ) -> dict[str, Any]:
+        """Look up stone, brick, colour, and mortar specs for a job or address and check yard stock."""
+        return materials_lookup_job_spec(
+            principal=principal,
+            job_specs=job_specs,
+            query=query,
+            yard_stock=yard_stock,
+        )
+
+    @tool(
+        name_override="address_get_dossier",
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def address_get_dossier_tool(service_address: str) -> dict[str, Any]:
+        """Assemble a chronological per-address dossier across quotes, photos, contracts, WOs, invoices, receipts, and deficiencies."""
+        return address_get_dossier(
+            ctx,
+            principal=principal,
+            service_address=service_address,
+        )
+
+    @tool(
+        name_override="warranty_list_and_log_deficiency",
+        needs_approval=True,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def warranty_list_and_log_deficiency_tool(
+        job_number: str = "",
+        description: str = "",
+        deficiency_cost: float = 0.0,
+        service_address: str = "",
+        list_only: bool = False,
+    ) -> dict[str, Any]:
+        """Log a new warranty/deficiency draft or list existing deficiency records with total cost."""
+        return warranty_list_and_log_deficiency(
+            ctx,
+            principal=principal,
+            job_number=job_number,
+            description=description,
+            deficiency_cost=deficiency_cost,
+            service_address=service_address,
+            list_only=list_only,
+        )
+
+    @tool(
+        name_override="quotes_list_stale_and_close_rate",
+        strict_mode=False,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def quotes_list_stale_and_close_rate_tool(
+        quotes: list[dict[str, Any]],
+        older_than_days: int = 7,
+    ) -> dict[str, Any]:
+        """Return open quotes older than older_than_days plus overall and per-estimator close rates."""
+        return quotes_list_stale_and_close_rate(
+            principal=principal,
+            quotes=quotes,
+            older_than_days=older_than_days,
+        )
+
+    @tool(
+        name_override="leads_list_unanswered",
+        strict_mode=False,
+        tool_input_guardrails=[draft_only_tool_input_guardrail],
+        tool_output_guardrails=[scrub_sensitive_tool_output_guardrail],
+    )
+    def leads_list_unanswered_tool(
+        leads: list[dict[str, Any]],
+        since_hours: float = 24.0,
+    ) -> dict[str, Any]:
+        """List leads that have not received a first response within since_hours."""
+        return leads_list_unanswered(
+            principal=principal,
+            leads=leads,
+            since_hours=since_hours,
+        )
+
     domain_tools: list[tuple[str, Any]] = [
         ("propose_customer_email_draft", propose_customer_email_draft),
         ("crew_assign_job", crew_assign_job_tool),
@@ -529,6 +740,15 @@ def build_office_assistant_agent(
         ("place_customer_callback", place_customer_callback_tool),
         ("draft_invoice_reminder", draft_invoice_reminder_tool),
         ("generate_daily_brief", generate_daily_brief_tool),
+        ("generate_quote_document", generate_quote_document_tool),
+        ("generate_contract_document", generate_contract_document_tool),
+        ("generate_work_order_document", generate_work_order_document_tool),
+        ("dispatch_check_readiness", dispatch_check_readiness_tool),
+        ("materials_lookup_job_spec", materials_lookup_job_spec_tool),
+        ("address_get_dossier", address_get_dossier_tool),
+        ("warranty_list_and_log_deficiency", warranty_list_and_log_deficiency_tool),
+        ("quotes_list_stale_and_close_rate", quotes_list_stale_and_close_rate_tool),
+        ("leads_list_unanswered", leads_list_unanswered_tool),
     ]
     allowed_set = set(allowed_tools) if allowed_tools is not None else None
     tools: list[Any] = [
